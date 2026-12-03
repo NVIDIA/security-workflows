@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+
+- Malware file scan reusable workflow — [`.github/workflows/malware-file-scan-pulse.yml`](.github/workflows/malware-file-scan-pulse.yml). Scans one file from the checkout or from an artifact uploaded earlier in the run, such as a release binary or archive, with the Pulse Malware Service. The file is staged alone and read-only; symbolic links, directories, empty files, and paths leaving their base are refused. The verdict is bound to the file: the report must name the SHA-256 of the staged bytes, which the `file_sha256` output carries. The upload goes directly to the service's S3 bucket, so the runner needs egress to it.
+- Malware image scan reusable workflow — [`.github/workflows/malware-image-scan-pulse.yml`](.github/workflows/malware-image-scan-pulse.yml). Scans a container image per platform digest; the service resolves the reference and pulls the image itself, so the runner talks only to Charon. The verdict is the worst platform's, and CLEAN needs a report and a scan ID for every platform the CLI submitted. `scanned_digests` records the `platform@digest` pairs the verdict covers.
+- Both scans share the malware scan's trust model: production Charon fixed in the workflow, the scanner image pinned by digest (`pulse-malware-scanner-cli` `2.0.1`, which exits 5 for a file or image verdict as it does for source code), Vault-issued `nvcr.io` credentials, no capabilities for the scanner container, `pull_request` refused, `failure_policy` with MALICIOUS always blocking, and an opt-in report artifact with the nSpect ID redacted. Neither is part of the security suite, because both scan build output.
+- CI — contract tests for both workflows (file staging, the file binding, the exit-code and report pairing, multi-platform verdicts, and the self-test switch), a check that the three malware engines' Vault, registry, tunnel, and cleanup steps and Charon settings stay identical, and live lanes: a CLEAN file and a generated EICAR test file for the file scan, gated on `ENABLE_PULSE_INTEGRATION`, and a public image for the image scan, gated on `ENABLE_PULSE_IMAGE_SCAN_INTEGRATION`.
+- Third-party notices — `actions/download-artifact`, pinned by SHA.
+
+### Known limitations
+
+- Malware image scan — **the recursive digest route is a prerequisite.** Registry-qualified references need `GET /api/v2/digest/**` on PCSF; a tenant with the single-segment grant, as this repository's has today, is refused. The CI image lane stays off until it is granted.
+- Malware image scan — **a private image must grant the service pull access.** The service pulls as its `svcsectool` account; an image that account cannot pull fails the scan. Public images need nothing.
+- Malware file scan — **runner egress to S3 is not yet exercised on nv-gha-runners.** Pulse reports no egress rules on the bucket and proved the upload from GitHub-hosted runners; the first live run here confirms it from this runner pool.
+- Malware file and image scans — **a partial scan warns rather than blocks**, matching the scanner, which reports it as informational. Content nested past the service's unpacking depth limit is not scanned.
+
 ## [0.7.0] - 2026-12-07
 
 Pulse scanner repin release: no new scans, inputs, or hooks. Action required: Pulse deleted the scanner images that v0.6.1 and earlier pin (eMudhra CA remediation), so on those releases the secret, vulnerability and malware scans fail at the image pull. Repin to this release for working scans. Inputs, permissions, status-check names, `failure_policy` behaviour, and every pre-commit hook are unchanged.
