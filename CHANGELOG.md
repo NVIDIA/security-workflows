@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Malware scan — the scanner is pinned to `pulse-malware-scanner-cli` `2.0.1` by digest (was `1.3.0`). It brings the 1.3.1–1.3.4 security updates, including the remediation for the compromised eMudhra CA key, and runs every scan on the Pulse Malware Service's Kubernetes-backed Spectra path, where every Pulse tenant now scans. The source-code scan's exit codes and report are unchanged, and callers change nothing.
+
 ### Fixed
 
 - GuardWords client setup — `install_client.py` finds the client in ProdSec releases from `prod-2026-11-24` on, which publish it without the release tag in the file name (`code_scanning_git_client_linux_amd64`). Until now the script reported `has no client for <os>/<arch> (published: none)` for every platform and stopped. Releases with tagged names still work. The hook itself is unchanged.
