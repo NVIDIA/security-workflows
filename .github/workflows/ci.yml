@@ -2685,6 +2685,11 @@ jobs:
               "panic": (None, "panic: runtime error\n\ngoroutine 1 [running]:"),
               "old-image": (None, 'Error: unknown command "file-scan" for '
                                   '"pulse-malware-scanner-cli"'),
+              "denied": (None, "✅\tVerified connectivity to dependent services.\n"
+                               "❌\tFailed to submit file for scan '/scan-input/fixture.bin': \n"
+                               "\tfailed to initiate scan with status code 403"),
+              "nspect-denied": (None, "❌\tnSpect cannot be reached with status code 403."),
+              "token-scope": (None, "❌\tYour SSA token is missing the necessary scope(s)."),
           }
           root = pathlib.Path(sys.argv[1])
           for name, (status, raw) in cases.items():
@@ -2762,7 +2767,21 @@ jobs:
             no-report 6 false/unavailable/configuration-or-authorization-error
           expect_class "exit 64 is an nSpect connectivity failure" \
             no-report 64 false/unavailable/nspect-connectivity
+          expect_class "a 403 is access-denied, not a scan error" \
+            denied 5 false/unavailable/access-denied
+          expect_class "a 403 from nSpect is access-denied, not an nSpect outage" \
+            nspect-denied 64 false/unavailable/access-denied
+          expect_class "the report fetch's missing-scope error is access-denied" \
+            token-scope 6 false/unavailable/access-denied
 
+          run_classify denied 5
+          if grep '^::error::Scanner: ' "$RUNNER_TEMP/log.txt" \
+              | grep -qF "for scan '/scan-input/fixture.bin': failed to initiate scan with status code 403"; then
+            echo "✓ the error annotation carries the cause the CLI indents below its summary line"
+          else
+            echo "::error::the error annotation must carry the CLI's indented cause line"
+            failures=$((failures+1))
+          fi
           run_classify clean 0
           if [ "$(classify_output scan_id)" != 0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0 ]; then
             echo "::error::the Pulse scan ID must be read from pulse-cli.log"
@@ -2952,6 +2971,14 @@ jobs:
           expect fail "a failed scan blocks"                   malicious-only 5 false FAILED skipped scan-failed
           expect fail "a CLEAN verdict not bound to the file blocks" strict 0 true CLEAN failure
           expect fail "a scan that never ran blocks"           strict "" false unavailable skipped
+          expect fail "an access-denied scan blocks" strict 5 false unavailable skipped access-denied
+          if grep -qF "NVIDIA/security-workflows's Charon tenant" "$RUNNER_TEMP/log.txt" \
+              && grep -qF "POST /v4/initiate, POST /v4/complete and GET /v4/report/*" "$RUNNER_TEMP/log.txt"; then
+            echo "✓ an access-denied scan names the tenant and the routes it needs"
+          else
+            echo "::error::an access-denied scan must name the tenant and the routes it needs"
+            failures=$((failures+1))
+          fi
 
           EXPECTED=MALICIOUS
           expect pass "the detection self-test passes on the MALICIOUS verdict it expects" \
@@ -3185,6 +3212,10 @@ jobs:
               "malicious-unreadable": (["MALICIOUS", None], 2, "❌\t1/2 scans are MALICIOUS."),
               "no-report": ([], 1, "❌\tFailed to submit the image scan."),
               "analyzing": (["ANALYZING"], 1, "❌\tImage scan has an unknown status."),
+              "digest-denied": ([], 0, "✅\tVerified connectivity to dependent services.\n"
+                                       "❌\tFailed to submit image for scan 'docker.io/library/alpine:3.20': \n"
+                                       "\tfailed to get PCSF digests with status 403 and response: "
+                                       "'{\"error_code\":\"EP-10700-7\",\"error_summary\":\"Forbidden\"}'"),
           }
           root = pathlib.Path(sys.argv[1])
           for name, (statuses, submitted, raw) in cases.items():
@@ -3259,7 +3290,17 @@ jobs:
             two-clean 5 false/CLEAN/unexpected-status
           expect_class "exit 1 with a MALICIOUS platform, the 2.0.0 pairing, is a scanner error" \
             one-malicious 1 false/MALICIOUS/scanner-error
+          expect_class "Charon refusing the digest lookup is access-denied, not a scan error" \
+            digest-denied 5 false/unavailable/access-denied
 
+          run_classify digest-denied 5
+          if grep '^::error::Scanner: ' "$RUNNER_TEMP/log.txt" \
+              | grep -qF "alpine:3.20': failed to get PCSF digests with status 403"; then
+            echo "✓ the error annotation carries the cause the CLI indents below its summary line"
+          else
+            echo "::error::the error annotation must carry the CLI's indented cause line"
+            failures=$((failures+1))
+          fi
           run_classify two-clean 0
           if [ "$(classify_output scan_ids)" != scan-two-clean-1,scan-two-clean-2 ]; then
             echo "::error::every platform's scan ID must be read from its report"
@@ -3442,6 +3483,15 @@ jobs:
           else
             echo "✓ an incomplete image scan names its diagnostic category"
           fi
+          expect fail "an access-denied image scan blocks" \
+            strict 5 false unavailable skipped access-denied
+          if grep -qF "NVIDIA/security-workflows's Charon tenant" "$RUNNER_TEMP/log.txt" \
+              && grep -qF "GET /api/v2/digest/** on PCSF" "$RUNNER_TEMP/log.txt"; then
+            echo "✓ an access-denied image scan names the tenant and the digest route"
+          else
+            echo "::error::an access-denied image scan must name the tenant and the digest route"
+            failures=$((failures+1))
+          fi
           EXPECTED=MALICIOUS
           expect pass "the detection self-test passes on the MALICIOUS verdict it expects" \
             strict 5 true MALICIOUS success
@@ -3458,15 +3508,15 @@ jobs:
   # ============================================================================
   # Malware file and image scans (Pulse) — live integration.
   #
-  # The file lanes are gated on ENABLE_PULSE_INTEGRATION, like the other malware live jobs. On
-  # top of that gate's prerequisites they need the file-scan routes on this repository's Charon
-  # tenant and egress from the runner to the service's S3 bucket, which the upload reaches
-  # directly. The detection lane scans an EICAR test file generated at run time and stays green
-  # through ci_expected_verdict, which only this repository can set.
+  # The file and image lanes are gated on ENABLE_PULSE_INTEGRATION, like the other malware live
+  # jobs. On top of that gate's prerequisites the file lanes need the file-scan routes on this
+  # repository's Charon tenant and egress from the runner to the service's S3 bucket, which the
+  # upload reaches directly. The detection lane scans an EICAR test file generated at run time
+  # and stays green through ci_expected_verdict, which only this repository can set.
   #
-  # The image lane has its own gate. PLACEHOLDER(image-scan-charon): set
-  # ENABLE_PULSE_IMAGE_SCAN_INTEGRATION once this repository's tenant holds the recursive
-  # /api/v2/digest/** route; the single-segment grant refuses registry-qualified references.
+  # The image lane needs the recursive GET /api/v2/digest/** route on the tenant's PCSF grant;
+  # with the single-segment grant, Charon refuses the digest lookup and the lane fails as
+  # access-denied.
   # ============================================================================
   malware-file-scan-fixtures:
     name: Malware file scan — prepare fixtures
@@ -3594,7 +3644,7 @@ jobs:
 
   malware-image-scan-pulse-positive:
     name: Malware image scan (Pulse) — positive
-    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' && vars.ENABLE_PULSE_IMAGE_SCAN_INTEGRATION == 'true' }}
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' }}
     permissions:
       id-token: write
     uses: ./.github/workflows/malware-image-scan-pulse.yml
