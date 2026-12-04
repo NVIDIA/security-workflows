@@ -303,7 +303,7 @@ This scan is not part of the [security suite](#security-suite--security-suiteyml
 Scan-specific prerequisites, on top of the [malware scan](#malware-scan--malware-scan-pulseyml)'s self-hosted runners, nSpect registration, platform variables, and trigger model:
 
 - **Egress from the runner to the service's S3 bucket** (`*.s3.us-west-2.amazonaws.com`). Charon lists this upload as a direct-egress exclusion, so the runner network must allow it.
-- **Charon routes.** The tenant must list the calling ref and the file-scan routes: nSpect's, and `POST /v4/initiate`, `POST /v4/complete`, and `GET /v4/report/*` on the Pulse Malware Service. The two write routes need a write-method exception approved for the environment.
+- **Charon routes.** The tenant must list the calling ref and the file-scan routes: nSpect's, and `POST /v4/initiate`, `POST /v4/complete`, and `GET /v4/report/*` on the Pulse Malware Service. The two write routes need a write-method exception approved for the environment. A missing route or ref fails the scan as `access-denied`.
 - **Permissions:** `contents: read` for the checkout, and `id-token: write`.
 
 `failure_policy`, the fail-closed handling of a scan without a verdict, the sanitized diagnostics, and `timeout_minutes` work as for the [malware scan](#malware-scan--malware-scan-pulseyml). A **partial scan** — the service stopped unpacking an archive at its depth limit, so content nested deeper went unscanned — passes with a warning and sets `partial_scan`. Check that output before releasing archives with deep nesting.
@@ -348,7 +348,7 @@ This scan is not part of the [security suite](#security-suite--security-suiteyml
 
 Scan-specific prerequisites, on top of the [malware scan](#malware-scan--malware-scan-pulseyml)'s:
 
-- **Charon routes.** The tenant must list the calling ref and the image-scan routes: nSpect's, `POST /v4/containerImage/scan` and `GET /v4/report/*` on the Pulse Malware Service, and `GET /health` and **`GET /api/v2/digest/**`** on PCSF. The recursive digest route is what a registry-qualified reference such as `ghcr.io/org/image` needs; a tenant granted only the single-segment `/api/v2/digest/*` is refused for it. The scan-submission route needs a write-method exception approved for the environment.
+- **Charon routes.** The tenant must list the calling ref and the image-scan routes: nSpect's, `POST /v4/containerImage/scan` and `GET /v4/report/*` on the Pulse Malware Service, and `GET /health` and **`GET /api/v2/digest/**`** on PCSF. The recursive digest route is what a registry-qualified reference such as `ghcr.io/org/image` needs; a tenant granted only the single-segment `/api/v2/digest/*` is refused for it, and the scan fails as `access-denied`. The scan-submission route needs a write-method exception approved for the environment.
 - **The service must be able to pull the image.** It pulls as its `svcsectool` service account, so a private image must grant that account pull access; an image it cannot pull fails the scan. Public images need nothing.
 - **Permissions:** `id-token: write` only.
 
