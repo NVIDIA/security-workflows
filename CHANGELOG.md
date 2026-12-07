@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Secret scan — the scanner image is pinned by digest in the workflow (`pulse-secret-scanner` `3.99.8-nvidia.5`) instead of read from the caller's `SECRET_SCAN_PULSE_IMAGE` / `SECRET_SCAN_PULSE_IMAGE_TAG` variables, which are no longer used. The previous `3.95.5-nvidia.3` was removed from `nvcr.io`, so callers must repin for a working scan.
+
 ### Fixed
 
 - GuardWords client setup — `install_client.py` finds the client in ProdSec releases from `prod-2026-11-24` on, which publish it without the release tag in the file name (`code_scanning_git_client_linux_amd64`). Until now the script reported `has no client for <os>/<arch> (published: none)` for every platform and stopped. Releases with tagged names still work. The hook itself is unchanged.

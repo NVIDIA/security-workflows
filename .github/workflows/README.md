@@ -139,7 +139,7 @@ The companion local-advisory lane is the `secret-scan-trufflehog`.
 Scan-specific prerequisites:
 
 - **Self-hosted runners only.** The job authenticates via OIDC → Vault and pulls the scanner image from `nvcr.io`; neither is reachable from GitHub-hosted runners.
-- **Vault / Pulse Actions variables** must be visible to the repository (`NV_VAULT_URL`, `NVCR_VAULT_*`, `SECRET_SCAN_PULSE_IMAGE`, `SECRET_SCAN_PULSE_IMAGE_TAG`).
+- **Vault Actions variables** must be visible to the repository (`NV_VAULT_URL`, `NVCR_VAULT_*`). The scanner image is pinned by digest in the workflow.
 
 Key inputs: `runs-on` (default `linux-amd64-cpu4`), `failure_policy` (`unverified` default — fail on verified secrets, warn on unverified; `strict` — fail on any finding; `all` — warn only).
 

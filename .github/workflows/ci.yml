@@ -219,7 +219,7 @@ jobs:
       contents: read
       id-token: write
     env:
-      PULSE_IMAGE: ${{ vars.SECRET_SCAN_PULSE_IMAGE }}:${{ vars.SECRET_SCAN_PULSE_IMAGE_TAG }}
+      PULSE_IMAGE: nvcr.io/0898940053369630/pulse/pulse-secret-scanner@sha256:309076b02bcdf4669375785617fcdc1af2b0df0835009531cd6e74573e3a4fb1  # 3.99.8-nvidia.5
       SCAN_RESULTS: verified,unknown,unverified
     steps:
       - name: Import nvcr.io credentials from Vault
@@ -248,6 +248,7 @@ jobs:
           rm -rf "$RUNNER_TEMP/dirty-strict"
           mkdir -p "$RUNNER_TEMP/dirty-strict"
           openssl genrsa -out "$RUNNER_TEMP/dirty-strict/id_rsa" 2048 2>/dev/null
+          chmod 644 "$RUNNER_TEMP/dirty-strict/id_rsa"  # the scanner runs as non-root
 
       - name: Assert scanner returns exit 185 for the planted unverified finding
         run: |
@@ -334,6 +335,36 @@ jobs:
     with:
       failure_policy: all
       ci_test_setup: true
+
+  secret-scan-contract:
+    name: Secret scan — contract tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Assert the scanner image is pinned by digest
+        run: |
+          set -euo pipefail
+          wf=.github/workflows/secret-scan-pulse.yml
+          if grep -n 'vars\.SECRET_SCAN_PULSE_IMAGE' "$wf"; then
+            echo "::error::$wf must not read the scanner image from caller variables."
+            exit 1
+          fi
+          pin() { sed -n 's/^ *PULSE_IMAGE: *\([^ ]*\).*/\1/p' "$1"; }
+          ref="$(pin "$wf")"
+          if [[ ! "$ref" =~ ^nvcr\.io/[^@:]+@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::$wf must pin PULSE_IMAGE by sha256 digest, got '$ref'."
+            exit 1
+          fi
+          if [ "$(pin .github/workflows/ci.yml)" != "$ref" ]; then
+            echo "::error::ci.yml must test the image $wf pins."
+            exit 1
+          fi
+          echo "✓ $ref"
 
   # ============================================================================
   # Security suite — self test the fan-out and the enable-* gating.
