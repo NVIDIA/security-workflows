@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Known limitations
 
-- Malware image scan — **the recursive digest route is a prerequisite.** Registry-qualified references need `GET /api/v2/digest/**` on PCSF; a tenant with the single-segment grant, as this repository's has today, is refused, and the scan fails as `access-denied`. This repository's CI image lane fails that way until its tenant is updated.
+- Malware image scan — **the recursive digest route is a prerequisite.** Registry-qualified references need `GET /api/v2/digest/**` on PCSF; a tenant with the single-segment grant is refused, and the scan fails as `access-denied`.
 - Malware image scan — **a private image must grant the service pull access.** The service pulls as its `svcsectool` account; an image that account cannot pull fails the scan. Public images need nothing.
 - Malware file scan — **runner egress to S3 is proven on the CPU pool only.** The upload ran from an nv-gha-runners CPU runner, which runs on AWS; the on-premises GPU pools are not yet exercised.
 - Malware file and image scans — **a partial scan warns rather than blocks**, matching the scanner, which reports it as informational. Content nested past the service's unpacking depth limit is not scanned.
