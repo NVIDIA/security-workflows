@@ -265,6 +265,10 @@ jobs:
           rm -rf "$RUNNER_TEMP/dirty-strict"
           mkdir -p "$RUNNER_TEMP/dirty-strict"
           openssl genrsa -out "$RUNNER_TEMP/dirty-strict/id_rsa" 2048 2>/dev/null
+          # openssl writes 0600. The scanner image runs as a non-root user, so it cannot read a
+          # file that mode, and skips it with a logged error while still exiting 0. Use the mode
+          # a checkout produces, which is what the scan sees in a real repository.
+          chmod 0644 "$RUNNER_TEMP/dirty-strict/id_rsa"
 
       - name: Assert scanner returns exit 185 for the planted unverified finding
         run: |
