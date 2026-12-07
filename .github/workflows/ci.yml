@@ -279,6 +279,42 @@ jobs:
           set -e
           if [ "$code" -ne 185 ]; then
             echo "::error::expected exit 185 (unverified finding), got ${code}"
+            # The scanner's own output never reached the job log, which left an exit-code
+            # mismatch undiagnosable. Report what it saw, by detector and verification state,
+            # without echoing any matched value.
+            echo "--- fixture ---"
+            ls -l "$RUNNER_TEMP/dirty-strict"
+            echo "--- scanner diagnostics ---"
+            docker run --rm -v "$RUNNER_TEMP/dirty-strict:/scan:ro" \
+              --entrypoint pulse-secret-scanner "$SCANNER_IMAGE_REF" \
+              filesystem /scan "--results=${SCAN_RESULTS}" --json \
+              > "$RUNNER_TEMP/neg-strict.json" 2>"$RUNNER_TEMP/neg-strict.json.err" || true
+            python3 - <<'PY'
+          import json, os, pathlib
+          tmp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          counts = {}
+          for raw in (tmp / "neg-strict.json").read_text(errors="replace").splitlines():
+              raw = raw.strip()
+              if not raw:
+                  continue
+              try:
+                  f = json.loads(raw)
+              except json.JSONDecodeError:
+                  continue
+              if not isinstance(f, dict) or "DetectorName" not in f:
+                  continue
+              if f.get("Verified"):
+                  state = "verified"
+              elif f.get("VerificationError"):
+                  state = "unknown"
+              else:
+                  state = "unverified"
+              counts[(str(f.get("DetectorName")), state)] = counts.get((str(f.get("DetectorName")), state), 0) + 1
+          print("findings by detector and state:", counts or "none")
+          err = (tmp / "neg-strict.json.err").read_text(errors="replace").strip()
+          print("scanner stderr (last 20 lines):")
+          print("\n".join(err.splitlines()[-20:]) or "  (empty)")
+          PY
             exit 1
           fi
           echo "✓ scanner returned 185; failure_policy=strict maps this to a job failure"
