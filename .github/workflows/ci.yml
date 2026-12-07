@@ -219,9 +219,26 @@ jobs:
       contents: read
       id-token: write
     env:
-      PULSE_IMAGE: ${{ vars.SECRET_SCAN_PULSE_IMAGE }}:${{ vars.SECRET_SCAN_PULSE_IMAGE_TAG }}
       SCAN_RESULTS: verified,unknown,unverified
     steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      # Read the pin from the workflow under test rather than repeating the digest here, so this
+      # lane always exercises the image the reusable workflow actually ships.
+      - name: Resolve the pinned scanner image
+        run: |
+          set -euo pipefail
+          ref="$(sed -n 's/^[[:space:]]*SCANNER_IMAGE_REF:[[:space:]]*//p' .github/workflows/secret-scan-pulse.yml)"
+          if [[ ! "$ref" =~ ^nvcr\.io/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Could not read a digest-pinned SCANNER_IMAGE_REF from secret-scan-pulse.yml (got '${ref}')."
+            exit 1
+          fi
+          printf 'SCANNER_IMAGE_REF=%s\n' "$ref" >> "$GITHUB_ENV"
+
       - name: Import nvcr.io credentials from Vault
         uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b  # v3.4.0
         with:
@@ -255,7 +272,7 @@ jobs:
           # otherwise a Docker/scanner error would masquerade as a detection.
           set +e
           docker run --rm -v "$RUNNER_TEMP/dirty-strict:/scan:ro" \
-            --entrypoint pulse-secret-scanner "$PULSE_IMAGE" \
+            --entrypoint pulse-secret-scanner "$SCANNER_IMAGE_REF" \
             filesystem /scan "--results=${SCAN_RESULTS}" --fail \
             > "$RUNNER_TEMP/neg-strict.log" 2>&1
           code=$?
@@ -334,6 +351,77 @@ jobs:
     with:
       failure_policy: all
       ci_test_setup: true
+
+  secret-scan-contract:
+    name: Secret scan — contract tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Assert the scanner image belongs to the workflow
+        run: |
+          set -euo pipefail
+          # The scanner reads the checked-out tree in a job holding OIDC, so callers must not be
+          # able to replace the image through their own variables.
+          if grep -nE 'vars\.SECRET_SCAN_PULSE_IMAGE' .github/workflows/secret-scan-pulse.yml; then
+            echo "::error::secret-scan-pulse.yml reads the scanner image from caller variables"
+            exit 1
+          fi
+          echo "✓ the scanner image is owned by the workflow"
+
+      - name: Assert the scanner image is pinned by digest
+        run: |
+          set -euo pipefail
+          ref="$(sed -n 's/^[[:space:]]*SCANNER_IMAGE_REF:[[:space:]]*//p' .github/workflows/secret-scan-pulse.yml)"
+          if [[ "$(printf '%s\n' "$ref" | grep -c .)" -ne 1 ]]; then
+            echo "::error::Expected exactly one SCANNER_IMAGE_REF in secret-scan-pulse.yml."
+            exit 1
+          fi
+          if [[ ! "$ref" =~ ^nvcr\.io/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::SCANNER_IMAGE_REF must be an nvcr.io reference pinned by sha256 digest, got '${ref}'."
+            exit 1
+          fi
+          echo "✓ the scanner image is pinned by digest: ${ref}"
+
+      - name: Assert the image guard accepts and rejects the right references
+        run: |
+          set -uo pipefail
+          # Exercises the same test the workflow's validation step runs. A placeholder image keeps
+          # these cases independent of the pinned release.
+          ALLOWED_REGISTRY=nvcr.io
+          DIGEST="$(printf 'a%.0s' $(seq 64))"
+          GOOD="${ALLOWED_REGISTRY}/0000000000000000/pulse/pulse-secret-scanner@sha256:${DIGEST}"
+          failures=0
+
+          check() {
+            local label="$1" ref="$2" want="$3" got=accepted
+            if [[ ! "$ref" =~ ^"$ALLOWED_REGISTRY"/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
+              got=rejected
+            fi
+            if [[ "$got" != "$want" ]]; then
+              echo "::error::${label}: expected ${want}, got ${got} (${ref})"
+              failures=$((failures + 1))
+            else
+              echo "✓ ${label}: ${got}"
+            fi
+          }
+
+          check "the pinned reference is accepted"               "$GOOD"                                                              accepted
+          check "a tag reference is rejected"                    "${ALLOWED_REGISTRY}/0000000000000000/pulse/pulse-secret-scanner:3.99.8-nvidia.5" rejected
+          check "a tag alongside the digest is rejected"          "${GOOD}:3.99.8-nvidia.5"                                            rejected
+          check "a truncated digest is rejected"                  "${ALLOWED_REGISTRY}/0000000000000000/pulse/pulse-secret-scanner@sha256:abc123" rejected
+          check "a foreign registry is rejected"                  "ghcr.io/0000000000000000/pulse/pulse-secret-scanner@sha256:${DIGEST}" rejected
+          check "the allowed host behind another host is rejected" "evil.example/${GOOD}"                                              rejected
+          check "a lookalike host is rejected"                    "nvcrXio/0000000000000000/pulse/pulse-secret-scanner@sha256:${DIGEST}" rejected
+
+          if (( failures > 0 )); then
+            echo "::error::${failures} image-guard case(s) behaved unexpectedly."
+            exit 1
+          fi
 
   # ============================================================================
   # Security suite — self test the fan-out and the enable-* gating.

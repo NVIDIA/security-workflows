@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- Secret scan — the scanner image is pinned by digest inside the workflow (the approved `3.99.8-nvidia.5` release) instead of composed from the caller's `SECRET_SCAN_PULSE_IMAGE` and `SECRET_SCAN_PULSE_IMAGE_TAG` variables, matching the malware and vulnerability scans. `vars` resolve against the *caller*, so the image was effectively caller-supplied for a job that holds OIDC; a caller can no longer substitute it. The run verifies the pulled image carries the pinned digest and reports it as a new `scanner_image_digest` output. **Consumers must take this release to get a working secret scan:** the previously configured `3.95.5-nvidia.3` was deleted from `nvcr.io` in ProdSec's eMudhra CA remediation, so every caller still resolving a tag fails at image pull with `failed to resolve reference … not found`. The two image variables are no longer read and can be removed from org and repository settings. A scanner upgrade is now a digest change in this repository, released as a new version.
+
 ### Fixed
 
 - GuardWords client setup — `install_client.py` finds the client in ProdSec releases from `prod-2026-11-24` on, which publish it without the release tag in the file name (`code_scanning_git_client_linux_amd64`). Until now the script reported `has no client for <os>/<arch> (published: none)` for every platform and stopped. Releases with tagged names still work. The hook itself is unchanged.

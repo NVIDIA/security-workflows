@@ -149,7 +149,7 @@ Specific per-workflow requirements are documented inline in each workflow file's
 To run the CI security workflows in your repository:
 
 1. **Get self-hosted runner access.** Your org must have the [`nvidia-runner-mgmt`](https://nv/gha-runner-app) app installed, and your repo must be granted a runner group (e.g. `nv-cpu-general`) via a PR to the [runner configuration repository](https://nv/gha-runner-config) — see [Requesting access](https://nv/gha-runner-access).
-2. **Confirm the Vault / Pulse Actions variables exist** (secret-scan only). The Pulse workflow reads repo/org variables `NV_VAULT_URL`, `NVCR_VAULT_*`, `SECRET_SCAN_PULSE_IMAGE`, and `SECRET_SCAN_PULSE_IMAGE_TAG`. If unset, the Vault step fails with `Input required and not supplied: url` — ask the GitHub-First platform team to provision them.
+2. **Confirm the Vault Actions variables exist** (secret-scan only). The Pulse workflow reads repo/org variables `NV_VAULT_URL` and `NVCR_VAULT_*`. If unset, the Vault step fails with `Input required and not supplied: url` — ask the GitHub-First platform team to provision them. The scanner image itself is pinned by digest in the workflow, so no image variable is needed.
 3. **Add the caller workflow** — reference the reusable workflow pinned by commit SHA, grant the permissions it declares, and set `runs-on` to a real label (see the [Example](#example)).
 4. **Add the pre-commit hook** (optional, local-advisory) — see the [hook catalogue](hooks/README.md).
 5. **Require the check** in branch protection once it is green.
