@@ -10,6 +10,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Secret scan — the scanner image is pinned by digest in the workflow (`pulse-secret-scanner` `3.99.8-nvidia.5`) instead of read from the caller's `SECRET_SCAN_PULSE_IMAGE` / `SECRET_SCAN_PULSE_IMAGE_TAG` variables, which are no longer used. The previous `3.95.5-nvidia.3` was removed from `nvcr.io`, so callers must repin for a working scan.
 - Malware scan — the scanner is pinned to `pulse-malware-scanner-cli` `2.0.1` (was `1.3.0`, removed from `nvcr.io`), the release Pulse approved for the eMudhra CA remediation. The source-code scan's inputs, exit codes and report are unchanged.
+- Vulnerability scan — the scanner is pinned to `pulse-oss-cli` `0.5.3-charon.13`, the current `charon-stable` (was `0.5.3-charon.11`, whose tag was removed from `nvcr.io`). The scan's inputs and outputs are unchanged.
 
 ### Fixed
 
