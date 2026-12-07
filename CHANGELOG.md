@@ -6,11 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-07
+
+Pulse scanner repin release: no new scans, inputs, or hooks. Action required: Pulse deleted the scanner images that v0.6.1 and earlier pin (eMudhra CA remediation), so on those releases the secret, vulnerability and malware scans fail at the image pull. Repin to this release for working scans. Inputs, permissions, status-check names, `failure_policy` behaviour, and every pre-commit hook are unchanged.
+
 ### Changed
 
 - Secret scan — the scanner image is pinned by digest in the workflow (`pulse-secret-scanner` `3.99.8-nvidia.5`) instead of read from the caller's `SECRET_SCAN_PULSE_IMAGE` / `SECRET_SCAN_PULSE_IMAGE_TAG` variables, which are no longer used. The previous `3.95.5-nvidia.3` was removed from `nvcr.io`, so callers must repin for a working scan.
 - Malware scan — the scanner is pinned to `pulse-malware-scanner-cli` `2.0.1` (was `1.3.0`, removed from `nvcr.io`), the release Pulse approved for the eMudhra CA remediation. The source-code scan's inputs, exit codes and report are unchanged.
-- Vulnerability scan — the scanner is pinned to `pulse-oss-cli` `0.5.3-charon.13` (`charon-stable`), replacing `0.5.3-charon.11`, which runners can no longer pull. This is an interim pin: the build predates Pulse's `0.5.7` remediation release, and a remediated Charon build will replace it. The scan's inputs and outputs are unchanged.
+- Vulnerability scan — the scanner is pinned to `pulse-oss-cli` `0.5.3-charon.13` (`charon-stable`), replacing `0.5.3-charon.11`, which runners can no longer pull. This is an interim pin until Pulse publishes a Charon build of its `0.5.7` remediation release or later; this build predates that release. The scan's inputs and outputs are unchanged.
+
+## [0.6.1] - 2026-11-25
+
+GuardWords client setup fix. No workflow, input, or hook changes.
 
 ### Fixed
 
@@ -135,7 +143,9 @@ First pilot release. Ships the secret-scan surface (Pulse reusable workflow + Tr
 
 - Third-party notices — TruffleHog (AGPL-3.0, developer-installed CLI) and the direct workflow actions (`actions/checkout`, `hashicorp/vault-action`, `docker/login-action`, `actions/setup-python`, `github/codeql-action/upload-sarif`) recorded in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) with SHA pins where applicable.
 
-[Unreleased]: https://github.com/NVIDIA/security-workflows/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/NVIDIA/security-workflows/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/NVIDIA/security-workflows/releases/tag/v0.7.0
+[0.6.1]: https://github.com/NVIDIA/security-workflows/releases/tag/v0.6.1
 [0.6.0]: https://github.com/NVIDIA/security-workflows/releases/tag/v0.6.0
 [0.5.0]: https://github.com/NVIDIA/security-workflows/releases/tag/v0.5.0
 [0.4.0]: https://github.com/NVIDIA/security-workflows/releases/tag/v0.4.0
