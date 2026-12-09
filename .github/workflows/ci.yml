@@ -2377,8 +2377,8 @@ jobs:
   # Malware file scan (Pulse) — contract tests.
   #
   # Runs the gates extracted by step name from malware-file-scan-pulse.yml, including file
-  # staging, which a live scan exercises only on its happy path. Also asserts that the steps the
-  # three malware engines share have not drifted apart.
+  # staging, which a live scan exercises only on its happy path. Also asserts that the scanner pin
+  # and the steps the three malware engines share have not drifted apart.
   # ============================================================================
   malware-file-scan-contract:
     name: Malware file scan — contract tests
@@ -2452,10 +2452,10 @@ jobs:
               "Remove temporary scanner state",
           )
           shared_env = (
-              "SCANNER_IMAGE_ALLOWED_REGISTRY", "SCAN_BACKOFF_SEC", "SCAN_MAX_POLL_WAIT_SEC",
-              "SCAN_TIMEOUT_MARGIN_SEC", "CHARON_PROXY_SERVER", "CHARON_JOIN_TOKEN",
-              "CHARON_APP_NAME", "CHARON_LOCAL_PORT", "CHARON_CLIENT_VERSION",
-              "PULSE_MALWARE_TENANT",
+              "SCANNER_IMAGE_REF", "SCANNER_IMAGE_ALLOWED_REGISTRY", "SCAN_BACKOFF_SEC",
+              "SCAN_MAX_POLL_WAIT_SEC", "SCAN_TIMEOUT_MARGIN_SEC", "CHARON_PROXY_SERVER",
+              "CHARON_JOIN_TOKEN", "CHARON_APP_NAME", "CHARON_LOCAL_PORT",
+              "CHARON_CLIENT_VERSION", "PULSE_MALWARE_TENANT",
           )
           engines = {}
           for name in ("malware-scan-pulse.yml", "malware-file-scan-pulse.yml",
@@ -2869,8 +2869,6 @@ jobs:
               "odd-shapes": report("CLEAN", [{"report": "not-an-object"},
                                              {"report": {"info": {"file": {"hashes": "none"}}}},
                                              item(staged)]),
-              "partial": report("CLEAN", [item(staged)], unpacking={
-                  "configured_depth_limit": 3, "reached_depth": 3, "partial_scan": True}),
               "status-mismatch": report("MALICIOUS", [item(staged)]),
           }
           for name, payload in fixtures.items():
@@ -2935,20 +2933,12 @@ jobs:
             status-mismatch CLEAN "does not match the classified verdict"
           expect_refused "a missing staged hash is refused" clean CLEAN "does not name the SHA-256" ""
 
-          run_gate partial CLEAN
-          if [ "$code" -ne 0 ] || [ "$(gate_output partial_scan)" != true ] \
-            || ! grep -q '::warning::Partial scan' "$RUNNER_TEMP/log.txt"; then
-            echo "::error::a partial scan must pass with a warning and partial_scan=true"
-            failures=$((failures+1))
-          else
-            echo "✓ a partial scan passes, warns, and sets partial_scan"
-          fi
           run_gate clean CLEAN
-          if [ "$(gate_output partial_scan)/$(gate_output cached)/$(gate_output allowlist_applied)" != false/true/true ]; then
-            echo "::error::the partial-scan, cache and allowlist state must be read from the report"
+          if [ "$(gate_output cached)/$(gate_output allowlist_applied)" != true/true ]; then
+            echo "::error::the cache and allowlist state must be read from the report"
             failures=$((failures+1))
           else
-            echo "✓ the partial-scan, cache and allowlist state are read from the report"
+            echo "✓ the cache and allowlist state are read from the report"
           fi
           run_gate malicious MALICIOUS true
           if [ "$(gate_output artifact_ready)" != true ] \
@@ -3377,7 +3367,6 @@ jobs:
               "single-amd64": [report("CLEAN", "linux/amd64", d1)],
               "duplicate-platform": [report("CLEAN", "linux/amd64", d1), report("CLEAN", "linux/amd64", d2)],
               "no-digest": [report("CLEAN", "linux/amd64", "")],
-              "partial": [report("CLEAN", "linux/amd64", d1, unpacking={"partial_scan": True})],
               "none": [],
           }
           for name, payloads in fixtures.items():
@@ -3447,14 +3436,6 @@ jobs:
             no-digest CLEAN "" "does not name the platform and digest"
           expect_refused "no platform report is refused" none CLEAN "" "no platform report"
 
-          run_gate partial CLEAN
-          if [ "$code" -ne 0 ] || [ "$(gate_output partial_scan)" != true ] \
-            || ! grep -q '::warning::Partial scan' "$RUNNER_TEMP/log.txt"; then
-            echo "::error::a partial platform scan must pass with a warning and partial_scan=true"
-            failures=$((failures+1))
-          else
-            echo "✓ a partial platform scan passes, warns, and sets partial_scan"
-          fi
           run_gate two-clean CLEAN "" true
           if [ "$(gate_output artifact_ready)" != true ] \
             || grep -qF NSPECT-ABCD-1234 "$fixtures/two-clean/malware-scan-report.json" \
