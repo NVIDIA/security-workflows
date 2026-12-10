@@ -11,6 +11,8 @@ Inputs and defaults are documented inline in each workflow's `workflow_call` blo
 | [`secret-scan-pulse.yml`](secret-scan-pulse.yml) | Secret | Pulse Secret Scanner — TruffleHog Enterprise, NVIDIA-licensed, Self-hosted runners only |
 | [`vuln-scan-pulse-oss.yml`](vuln-scan-pulse-oss.yml) | Vulnerability (SCA) | Pulse OSS CLI reporting to nSpect over a Charon tunnel, NVIDIA-internal, Self-hosted runners only |
 | [`malware-scan-pulse.yml`](malware-scan-pulse.yml) | Malware | Pulse Malware Service (ReversingLabs), which fetches the commit itself over a Charon tunnel, NVIDIA-internal, Self-hosted runners only |
+| [`malware-file-scan-pulse.yml`](malware-file-scan-pulse.yml) | Malware (one file, e.g. a release artifact) | Pulse Malware Service (ReversingLabs) on a file the job uploads, over a Charon tunnel plus a direct S3 upload, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
+| [`malware-image-scan-pulse.yml`](malware-image-scan-pulse.yml) | Malware (container image) | Pulse Malware Service (ReversingLabs), which pulls the image itself and scans each platform, over a Charon tunnel, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
 | [`sast-scan-codeql.yml`](sast-scan-codeql.yml) | SAST | CodeQL (`github/codeql-action`, pinned inside the workflow) |
 
 ## Using a workflow
@@ -248,7 +250,7 @@ Scan-specific prerequisites:
 - **Self-hosted runners only.** OIDC → Vault, `nvcr.io`, and the Charon tunnel are all unreachable from GitHub-hosted runners.
 - **nSpect registration.** Register the repository and set its ID as a repository variable `NSPECT_ID`, then pass it as `nspect_id`. The scanner accepts only the uppercase form, `NSPECT-XXXX-XXXX`, so the workflow refuses anything else before it pulls the image.
 - **Platform variables**, provisioned for the organization by the GitHub-First platform team: `NV_VAULT_URL`, `NVCR_VAULT_ROLE`, `NVCR_VAULT_JWT_PATH`, `NVCR_VAULT_NAMESPACE`, `NVCR_VAULT_SECRET_PATH`. A missing one is named by the workflow rather than surfacing later as a Vault failure. The Charon tunnel settings are owned by the workflow, not read from variables: it fixes the production proxy, join token, application, and local port, so a caller cannot send the scan, or the job's OIDC token, through another proxy.
-- **Scanner image pinned by digest inside the workflow** (the approved `2.0.1` release), so a caller cannot substitute another image, and every run records the digest it executed in the job summary and the `scanner_image_digest` output. Neither `MALWARE_SCAN_PULSE_IMAGE` nor `MALWARE_SCAN_PULSE_IMAGE_TAG` is read. A scanner upgrade is a digest change in this repository, so a new scanner release reaches callers as a new release of this workflow.
+- **Scanner image pinned by digest inside the workflow** (the approved `2.0.2` release), so a caller cannot substitute another image, and every run records the digest it executed in the job summary and the `scanner_image_digest` output. Neither `MALWARE_SCAN_PULSE_IMAGE` nor `MALWARE_SCAN_PULSE_IMAGE_TAG` is read. A scanner upgrade is a digest change in this repository, so a new scanner release reaches callers as a new release of this workflow.
 - **Optional `MALWARE_SCAN_TUNNEL_CLIENT_VERSION`** pins the Teleport tunnel client to an approved bare semver. Leave it unset and the version is resolved from the Charon proxy; pinning is the supply-chain-safer choice.
 - **Trigger model**, identical to the secret scan: the workflow **rejects `pull_request` and `pull_request_target`**, so call it from `push`, `schedule`, or `workflow_dispatch`. Pull-request coverage comes from `copy-pr-bot`'s `pull-request/<n>` mirror branches, added to your `push` filter as the [pilot consumers already do](../../README.md#onboarding-a-repository).
 - **Charon allowlist — refs *and* routes.** Charon authorizes per tenant, per ref, and per route, so the repository's tenant must list the calling ref and every nSpect and Pulse Malware Service route the scan uses. The scan-submission route is not in the set tenants are granted by default and needs platform approval. A ref or route the tenant does not list fails the scan; it never passes it. A tenant that does not list the copy-pr-bot mirror refs (`refs/heads/pull-request/*`) makes this scan a post-merge and scheduled gate rather than a merge gate.
@@ -288,6 +290,142 @@ jobs:
     #   failure_policy: malicious-only  # warn on SUSPICIOUS (default: strict — block it)
     #   upload_report: true
     #   timeout_minutes: 90             # job timeout; report polling is derived from it
+```
+
+### Malware file scan — [`malware-file-scan-pulse.yml`](malware-file-scan-pulse.yml)
+
+Asks the Pulse Malware Service to scan **one file** with ReversingLabs: a file from the run's checkout, or one from an artifact that an earlier job in the same run uploaded, such as a release binary, wheel, or archive. The scanner sees that file alone, copied into a read-only directory. Symbolic links, directories, empty files, and paths that lead out of the checkout or the artifact are refused before anything is uploaded. nSpect and the service are reached through the production Charon tunnel, as for the source-code scan, but **the file's bytes go directly from the runner to the service's S3 bucket** through a presigned upload, which Charon does not carry. Files of 5 GB or more upload in parts.
+
+The verdict is **bound to the file**: the job records the SHA-256 of the bytes it staged, the report must name the same hash, and the `file_sha256` output carries it, so a release job can check that it publishes what was scanned.
+
+This scan is not part of the [security suite](#security-suite--security-suiteyml): it scans build output, so call it after the job that produces the file. Scan several files with a matrix over `file_path`.
+
+Scan-specific prerequisites, on top of the [malware scan](#malware-scan--malware-scan-pulseyml)'s self-hosted runners, nSpect registration, platform variables, and trigger model:
+
+- **Egress from the runner to the service's S3 bucket** (`*.s3.us-west-2.amazonaws.com`). Charon lists this upload as a direct-egress exclusion, so the runner network must allow it.
+- **Charon routes.** The tenant must list the calling ref and the file-scan routes: nSpect's, and `POST /v4/initiate`, `POST /v4/complete`, and `GET /v4/report/*` on the Pulse Malware Service. The two write routes need a write-method exception approved for the environment. A missing route or ref fails the scan as `access-denied`.
+- **Permissions:** `contents: read` for the checkout, and `id-token: write`.
+
+`failure_policy`, the fail-closed handling of a scan without a verdict, the sanitized diagnostics, and `timeout_minutes` work as for the [malware scan](#malware-scan--malware-scan-pulseyml).
+
+Key inputs: `nspect_id` and `file_path` (required), `artifact_name`, `runs-on` (default `linux-amd64-cpu4`; it must be an nv-gha-runners label, which the workflow does not check), `failure_policy` (default `strict`), `upload_report` (default `false`), `timeout_minutes` (default `60`).
+Outputs: `verdict`, `flagged_count`, `scanner_exit_code`, `scan_id`, `scanner_image_digest`, `file_sha256`.
+`ci_expected_verdict` exists only for this repository's own detection self-test; the workflow refuses it in any other repository.
+
+```yaml
+jobs:
+  build:
+    runs-on: linux-amd64-cpu4
+    steps:
+      - uses: actions/checkout@<COMMIT-SHA>
+      - run: make dist                      # writes dist/tool-linux-amd64.tar.gz
+      - uses: actions/upload-artifact@<COMMIT-SHA>
+        with:
+          name: release-binaries
+          path: dist/
+
+  malware-file-scan:
+    needs: build
+    permissions:
+      contents: read
+      id-token: write
+    uses: NVIDIA/security-workflows/.github/workflows/malware-file-scan-pulse.yml@<COMMIT-SHA>
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      artifact_name: release-binaries
+      file_path: tool-linux-amd64.tar.gz    # relative to the artifact root
+
+  publish:
+    needs: [build, malware-file-scan]       # publishes only after a passing scan
+    runs-on: linux-amd64-cpu4
+    steps:
+      - uses: actions/download-artifact@<COMMIT-SHA>
+        with:
+          name: release-binaries
+          path: dist/
+      - name: Publish only the bytes that were scanned, and only if CLEAN
+        env:
+          VERDICT: ${{ needs.malware-file-scan.outputs.verdict }}
+          SCANNED_SHA256: ${{ needs.malware-file-scan.outputs.file_sha256 }}
+        run: |
+          set -euo pipefail
+          # Under failure_policy: malicious-only, a SUSPICIOUS verdict passes the scan job.
+          if [ "$VERDICT" != CLEAN ]; then
+            echo "::error::The scan verdict is ${VERDICT:-unavailable}, not CLEAN."
+            exit 1
+          fi
+          actual="$(sha256sum dist/tool-linux-amd64.tar.gz | cut -d' ' -f1)"
+          if [ -z "$SCANNED_SHA256" ] || [ "$actual" != "$SCANNED_SHA256" ]; then
+            echo "::error::dist/tool-linux-amd64.tar.gz is not the file that was scanned."
+            exit 1
+          fi
+          # ... publish dist/tool-linux-amd64.tar.gz
+```
+
+### Malware image scan — [`malware-image-scan-pulse.yml`](malware-image-scan-pulse.yml)
+
+Asks the Pulse Malware Service to scan a **container image**. PCSF resolves the reference to one digest per platform, or to the one `platform` you request, and the service pulls and scans each digest itself, so the runner neither pulls the image nor needs registry credentials for it. Every call the runner makes goes through the production Charon tunnel. The image's verdict is the worst of its platforms: MALICIOUS if any platform is, then SUSPICIOUS, and CLEAN only when every platform the CLI submitted came back CLEAN with a report and a scan ID of its own. A platform that never reports fails the scan.
+
+This scan is not part of the [security suite](#security-suite--security-suiteyml) either: the image must already be in a registry the service can pull from, so a release pushes to a staging location, scans it by digest, and promotes it only after the scan passes. Pass a **digest reference**: a tag is resolved when the scan runs and may name a different image by the time you publish. The `scanned_digests` output records the `platform@digest` pairs the verdict covers.
+
+**The verdict covers what the service resolved when the scan ran, and the workflow does not compare it with `image_ref`.** Each report names a platform manifest digest, which matches an `@sha256:` digest in `image_ref` only for a single-platform image; for a multi-platform index, the platform digests cannot be traced back to the index without registry access. Promote exactly the digests in `scanned_digests`: the example below checks every platform digest of the image it promotes before promoting it.
+
+Scan-specific prerequisites, on top of the [malware scan](#malware-scan--malware-scan-pulseyml)'s:
+
+- **Charon routes.** The tenant must list the calling ref and the image-scan routes: nSpect's, `POST /v4/containerImage/scan` and `GET /v4/report/*` on the Pulse Malware Service, and `GET /health` and **`GET /api/v2/digest/**`** on PCSF. The recursive digest route is what a registry-qualified reference such as `ghcr.io/org/image` needs; a tenant granted only the single-segment `/api/v2/digest/*` is refused for it, and the scan fails as `access-denied`. The scan-submission route needs a write-method exception approved for the environment.
+- **The service must be able to pull the image.** It pulls as its `svcsectool` service account, so a private image must grant that account pull access; an image it cannot pull fails the scan. Public images need nothing.
+- **Permissions:** `id-token: write` only.
+
+`failure_policy`, the fail-closed handling, the diagnostics, and `timeout_minutes` work as for the [file scan](#malware-file-scan--malware-file-scan-pulseyml).
+
+Key inputs: `nspect_id` and `image_ref` (required), `platform` (default: every platform), `runs-on` (an nv-gha-runners label, as for the file scan), `failure_policy`, `upload_report`, `timeout_minutes`.
+Outputs: `verdict`, `flagged_count`, `scanner_exit_code`, `scan_ids`, `scanned_digests`, `platform_count`, `scanner_image_digest`.
+As in the file scan, `ci_expected_verdict` is for this repository's self-test only.
+
+```yaml
+jobs:
+  build-and-push:
+    # ... pushes the image to a staging location; outputs digest: sha256:<...>
+
+  malware-image-scan:
+    needs: build-and-push
+    permissions:
+      id-token: write
+    uses: NVIDIA/security-workflows/.github/workflows/malware-image-scan-pulse.yml@<COMMIT-SHA>
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      image_ref: ghcr.io/<org>/<image>@${{ needs.build-and-push.outputs.digest }}
+      # platform: linux/amd64             # default: every platform digest
+
+  promote:
+    needs: [build-and-push, malware-image-scan]   # promotes only after a passing scan
+    runs-on: linux-amd64-cpu4
+    steps:
+      # ... log in to the staging registry
+      - name: Promote only the platform digests that were scanned, and only if CLEAN
+        env:
+          VERDICT: ${{ needs.malware-image-scan.outputs.verdict }}
+          IMAGE: ghcr.io/<org>/<image>@${{ needs.build-and-push.outputs.digest }}
+          SCANNED: ${{ needs.malware-image-scan.outputs.scanned_digests }}
+        run: |
+          set -euo pipefail
+          # Under failure_policy: malicious-only, a SUSPICIOUS verdict passes the scan job.
+          if [ "$VERDICT" != CLEAN ]; then
+            echo "::error::The scan verdict is ${VERDICT:-unavailable}, not CLEAN."
+            exit 1
+          fi
+          # An index lists its platform manifests (attestation manifests have platform
+          # "unknown"); a single-platform image is its own manifest.
+          raw="$(docker buildx imagetools inspect --raw "$IMAGE")"
+          digests="$(jq -r '.manifests[]? | select(.platform.os != "unknown") | .digest' <<<"$raw")"
+          [ -n "$digests" ] || digests="${IMAGE##*@}"
+          for digest in $digests; do
+            case ",${SCANNED}," in
+              *"@${digest},"*) ;;
+              *) echo "::error::${digest} was not scanned (scanned: ${SCANNED})."; exit 1 ;;
+            esac
+          done
+          # ... promote "$IMAGE" by digest
 ```
 
 ### SAST — [`sast-scan-codeql.yml`](sast-scan-codeql.yml)
