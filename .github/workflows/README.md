@@ -343,11 +343,17 @@ jobs:
         with:
           name: release-binaries
           path: dist/
-      - name: Publish only the bytes that were scanned
+      - name: Publish only the bytes that were scanned, and only if CLEAN
         env:
+          VERDICT: ${{ needs.malware-file-scan.outputs.verdict }}
           SCANNED_SHA256: ${{ needs.malware-file-scan.outputs.file_sha256 }}
         run: |
           set -euo pipefail
+          # Under failure_policy: malicious-only, a SUSPICIOUS verdict passes the scan job.
+          if [ "$VERDICT" != CLEAN ]; then
+            echo "::error::The scan verdict is ${VERDICT:-unavailable}, not CLEAN."
+            exit 1
+          fi
           actual="$(sha256sum dist/tool-linux-amd64.tar.gz | cut -d' ' -f1)"
           if [ -z "$SCANNED_SHA256" ] || [ "$actual" != "$SCANNED_SHA256" ]; then
             echo "::error::dist/tool-linux-amd64.tar.gz is not the file that was scanned."
@@ -396,12 +402,18 @@ jobs:
     runs-on: linux-amd64-cpu4
     steps:
       # ... log in to the staging registry
-      - name: Promote only the platform digests that were scanned
+      - name: Promote only the platform digests that were scanned, and only if CLEAN
         env:
+          VERDICT: ${{ needs.malware-image-scan.outputs.verdict }}
           IMAGE: ghcr.io/<org>/<image>@${{ needs.build-and-push.outputs.digest }}
           SCANNED: ${{ needs.malware-image-scan.outputs.scanned_digests }}
         run: |
           set -euo pipefail
+          # Under failure_policy: malicious-only, a SUSPICIOUS verdict passes the scan job.
+          if [ "$VERDICT" != CLEAN ]; then
+            echo "::error::The scan verdict is ${VERDICT:-unavailable}, not CLEAN."
+            exit 1
+          fi
           # An index lists its platform manifests (attestation manifests have platform
           # "unknown"); a single-platform image is its own manifest.
           raw="$(docker buildx imagetools inspect --raw "$IMAGE")"
