@@ -13,6 +13,7 @@ Inputs and defaults are documented inline in each workflow's `workflow_call` blo
 | [`malware-scan-pulse.yml`](malware-scan-pulse.yml) | Malware | Pulse Malware Service (ReversingLabs), which fetches the commit itself over a Charon tunnel, NVIDIA-internal, Self-hosted runners only |
 | [`malware-file-scan-pulse.yml`](malware-file-scan-pulse.yml) | Malware (one file, e.g. a release artifact) | Pulse Malware Service (ReversingLabs) on a file the job uploads, over a Charon tunnel plus a direct S3 upload, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
 | [`malware-image-scan-pulse.yml`](malware-image-scan-pulse.yml) | Malware (container image) | Pulse Malware Service (ReversingLabs), which pulls the image itself and scans each platform, over a Charon tunnel, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
+| [`container-scan-pulse.yml`](container-scan-pulse.yml) | Vulnerability, license and content checks (container image) | Pulse Container Scanner (pulse-cli with Anchore). The runner pulls the image and builds the SBOM, which reaches Anchore over a Charon tunnel; ProdSec's release policy is pinned in the workflow. NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
 | [`sast-scan-codeql.yml`](sast-scan-codeql.yml) | SAST | CodeQL (`github/codeql-action`, pinned inside the workflow) |
 
 ## Using a workflow
@@ -426,6 +427,56 @@ jobs:
             esac
           done
           # ... promote "$IMAGE" by digest
+```
+
+### Container scan — [`container-scan-pulse.yml`](container-scan-pulse.yml)
+
+Scans a **container image** with the Pulse Container Scanner: OSS vulnerabilities, licenses, an SBOM, and ProdSec's global content checks (for example a `.git` directory or internal URLs left in the image). The scanner covers one platform per run, so the workflow runs one job per entry in `platforms` and the `pulse-container` job aggregates them; require that job's check, not the per-platform ones. Unlike the [malware image scan](#malware-image-scan--malware-image-scan-pulseyml), **the runner pulls the image** and builds the SBOM itself, then imports it into Anchore through the production Charon tunnel; a digest Anchore already holds is not rebuilt. Malware is out of scope here: run the malware image scan on the same digests.
+
+**The policy is ProdSec's, and callers cannot replace it.** ProdSec's `prodsec_approved_release_policy.json` (blocks anything above medium severity) is embedded in the workflow, pinned by SHA-256, and applied to every scan with ProdSec's global VEX merged in. A result stands only where the scanner's exit code, its message and its reports agree:
+
+| Result | Meaning | Blocks |
+|---|---|---|
+| `success` | The policy passed (or only warned) and the content checks passed | No |
+| `policy-failure` | A finding the policy stops on, such as a High or Critical vulnerability | Yes, unless `failure_policy: report-vulnerabilities` |
+| `content-check-failure` | ProdSec's global content checks failed | Always |
+| `infrastructure-failure` | Anything else: the scan did not complete, its reports do not add up, or Anchore reports it could not complete an evaluation (`evaluation-error`) | Always |
+
+`report-vulnerabilities` is for onboarding; a release gate uses the default `strict`.
+
+**`image_ref` is a tag.** Digest references are refused: the scanner imports an image Anchore has not analysed only by tag, and refuses a tag combined with a digest. The tag is resolved when the scan runs, so a release promotes the `platform@digest` pairs in `scanned_digests` after checking them against the digests it built.
+
+Scan-specific prerequisites:
+
+- **Charon routes.** The tenant must list the calling ref and grant nSpect's ID lookup and the `pulse-anchore` routes, including the import and policy-upload `POST` routes, which need a Tier C write exception. Charon serves the Anchore backend only to `push` and `workflow_dispatch`, so the workflow refuses every other event, `schedule` and `pull_request` included. Limit `pulse-anchore` to the refs that publish images, such as `refs/heads/main` and release tags, with the tenant's `backend_allowed_refs`, so that copy-pr-bot mirror branches cannot import SBOMs.
+- **Read access to the image.** For `ghcr.io`, the job's GitHub token is used; grant `packages: read`. For another private registry, pass `registry` with the `registry_username` and `registry_password` secrets, and use a short-lived credential. The credentials reach only the scanner on the runner, never Anchore.
+- **Disk.** The runner pulls every layer of the platform it scans; size the runner for the image.
+- **Permissions:** `id-token: write` and `packages: read`.
+
+Charon mode applies ProdSec's global VEX and vendor VEX, but not Exception Tracker digest VEX, VEXStream's in-triage VEX, or approved-parent VEX, and it does not write results to nSpect. An image can therefore fail here and pass in a GitLab pipeline.
+
+Key inputs: `nspect_id` and `image_ref` (required; a tag), `platforms` (JSON array, default `["linux/amd64"]`, at most 8), `failure_policy` (`strict` or `report-vulnerabilities`), `registry`, `upload_report`, `timeout_minutes` (per platform), `runs-on`.
+Outputs: `scan_result`, `results` (one JSON record per platform), `scanned_digests`, `platform_count`, `scanner_image_digest`.
+`ci_expected_result` is for this repository's self-test only.
+
+```yaml
+jobs:
+  build-and-push:
+    # ... pushes the image to a staging tag; outputs tag and digest: sha256:<...>
+
+  container-scan:
+    needs: build-and-push
+    permissions:
+      id-token: write
+      packages: read
+    uses: NVIDIA/security-workflows/.github/workflows/container-scan-pulse.yml@<COMMIT-SHA>
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      image_ref: ghcr.io/<org>/<image>:${{ needs.build-and-push.outputs.tag }}
+      platforms: '["linux/amd64","linux/arm64/v8"]'
+
+  # promote: needs [build-and-push, container-scan, malware-image-scan], as in the
+  # malware image scan example, checking the platform digests against scanned_digests.
 ```
 
 ### SAST — [`sast-scan-codeql.yml`](sast-scan-codeql.yml)

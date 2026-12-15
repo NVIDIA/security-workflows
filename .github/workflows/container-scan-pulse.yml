@@ -1,0 +1,1395 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Security Workflows — Container Scan (Pulse) reusable workflow.
+#
+# Scans a container image with the Pulse Container Scanner (pulse-cli with Anchore), one job per
+# platform. The runner builds the SBOM and imports it into Anchore through the production Charon
+# tunnel, authenticated with GitHub OIDC. ProdSec's release policy is pinned in this workflow.
+#
+# Prerequisites for the calling repository: an nv-gha-runners grant; the Vault variables; a Charon
+# tenant that lists the calling ref and the pulse-anchore routes; an nSpect ID; read access to the
+# image; and a push or workflow_dispatch trigger.
+
+name: Container Scan (Pulse)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label to run on (an nv-gha-runners label).
+        type: string
+        required: false
+        default: linux-amd64-cpu4
+      nspect_id:
+        description: >-
+          nSpect ID for the calling repository (NSPECT-XXXX-XXXX, uppercase).
+          Supply it from the NSPECT_ID repository variable.
+        type: string
+        required: true
+      image_ref:
+        description: >-
+          Image to scan by tag, e.g. ghcr.io/org/image:1.2.3 or docker.io/library/alpine:3.20.
+          A digest reference is refused: the scanner imports an image Anchore has not seen only by
+          tag, and refuses a tag and a digest together. The tag is resolved when the scan runs, so
+          promote the digests in scanned_digests, not the tag.
+        type: string
+        required: true
+      platforms:
+        description: >-
+          JSON array of the platforms to scan, one job each, e.g. '["linux/amd64","linux/arm64/v8"]'.
+          The scanner covers one platform per run, so list every platform the image ships.
+          At most 8, no repeats.
+        type: string
+        required: false
+        default: '["linux/amd64"]'
+      failure_policy:
+        description: >-
+          Pipeline failure behavior. A failed content check (ProdSec's global checks, e.g. a .git
+          directory or internal URLs left in the image) and any scan that does not complete fail
+          the job under every value. Allowed:
+          - strict (default) — a failed vulnerability policy fails the job too.
+          - report-vulnerabilities — a failed vulnerability policy warns instead. For onboarding
+            only; a release gate must use strict.
+        type: string
+        required: false
+        default: strict
+      registry:
+        description: >-
+          Registry host for registry_username and registry_password, e.g. nvcr.io. Without them,
+          an image on ghcr.io is pulled with the job's GitHub token (grant packages: read).
+        type: string
+        required: false
+        default: ''
+      upload_report:
+        description: >-
+          Upload the scan reports (vulnerabilities, licenses, SBOM, policy evaluations), nSpect ID
+          redacted, as a 3-day artifact per platform.
+        type: boolean
+        required: false
+        default: false
+      timeout_minutes:
+        description: >-
+          Per-platform job timeout in minutes, from 10 to 360. Raise it for large images: the
+          runner pulls every layer before the SBOM is built.
+        type: number
+        required: false
+        default: 60
+      ci_expected_result:
+        description: >-
+          Self-test only, honoured only in NVIDIA/security-workflows and refused elsewhere. Set to
+          policy-failure, a completed scan that fails the vulnerability policy passes, so the
+          policy self-test can assert the result without a red run.
+        type: string
+        required: false
+        default: ''
+    secrets:
+      registry_username:
+        description: Username for the registry input. Use a short-lived credential.
+        required: false
+      registry_password:
+        description: Password or token for the registry input. Use a short-lived credential.
+        required: false
+    outputs:
+      scan_result:
+        description: >-
+          success, policy-failure, content-check-failure or infrastructure-failure: the worst
+          result across the requested platforms.
+        value: ${{ jobs.pulse-container.outputs.scan_result }}
+      results:
+        description: >-
+          JSON array with one record per requested platform: platform, digest, scan_result,
+          scanner_exit_code, policy_status, global_policy_status, diagnostic_category, counts,
+          cached and scanner_version.
+        value: ${{ jobs.pulse-container.outputs.results }}
+      scanned_digests:
+        description: Comma-separated platform@digest pairs of the platforms whose scan completed.
+        value: ${{ jobs.pulse-container.outputs.scanned_digests }}
+      platform_count:
+        description: Number of platforms requested.
+        value: ${{ jobs.pulse-container.outputs.platform_count }}
+      scanner_image_digest:
+        description: Digest of the scanner image the run executed.
+        value: ${{ jobs.pulse-container.outputs.scanner_image_digest }}
+
+permissions: {}
+
+jobs:
+  scan:
+    name: pulse-container-scan (${{ matrix.platform }})
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: ${{ inputs.timeout_minutes }}
+    permissions:
+      id-token: write  # OIDC tokens for Vault, the Teleport tunnel, and Charon
+      packages: read   # the job token pulls a private ghcr.io image
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: ${{ fromJSON(inputs.platforms) }}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      call_key: ${{ steps.contract.outputs.call_key }}
+    env:
+      # Approved release (pulse-container-scanner v6.5.11). Pinned by digest because the scanner
+      # receives the job's OIDC request credentials; callers cannot substitute it.
+      SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-container-scanner-cli@sha256:f8d71b597ff514c91f08a4b64dea6af4d303d5a9695007864b5ac56d421ba94a
+      SCANNER_IMAGE_ALLOWED_REGISTRY: nvcr.io
+      # The production Charon tunnel, fixed so a caller's variables cannot send the scan, or the
+      # job's OIDC token, through another proxy.
+      CHARON_PROXY_SERVER: ext-nv-prd-apps.teleport.sh:443
+      CHARON_JOIN_TOKEN: charon-gha-runners
+      CHARON_APP_NAME: charon
+      CHARON_LOCAL_PORT: "8888"
+      CHARON_CLIENT_VERSION: ${{ vars.CONTAINER_SCAN_TUNNEL_CLIENT_VERSION || 'auto' }}
+      # SHA-256 of the embedded ProdSec release policy; changing either is a default-policy change.
+      POLICY_SHA256: 0562eb41659be1db17a8e555bd251ac14e08663b049df643869e5024b2a7a4e5
+    steps:
+      - name: Validate scan contract
+        id: contract
+        env:
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          INPUT_FAILURE_POLICY: ${{ inputs.failure_policy }}
+          INPUT_TIMEOUT_MINUTES: ${{ inputs.timeout_minutes }}
+          INPUT_IMAGE_REF: ${{ inputs.image_ref }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          INPUT_CI_EXPECTED_RESULT: ${{ inputs.ci_expected_result }}
+          MATRIX_PLATFORM: ${{ matrix.platform }}
+          HAS_REGISTRY_USERNAME: ${{ secrets.registry_username != '' }}
+          HAS_REGISTRY_PASSWORD: ${{ secrets.registry_password != '' }}
+          NV_VAULT_URL: ${{ vars.NV_VAULT_URL }}
+          NVCR_VAULT_ROLE: ${{ vars.NVCR_VAULT_ROLE }}
+          NVCR_VAULT_JWT_PATH: ${{ vars.NVCR_VAULT_JWT_PATH }}
+          NVCR_VAULT_NAMESPACE: ${{ vars.NVCR_VAULT_NAMESPACE }}
+          NVCR_VAULT_SECRET_PATH: ${{ vars.NVCR_VAULT_SECRET_PATH }}
+        run: |
+          set -euo pipefail
+
+          case "$GITHUB_EVENT_NAME" in
+            push|workflow_dispatch) ;;
+            *)
+              echo "::error::${GITHUB_EVENT_NAME} cannot run this scan: Charon serves the Pulse Anchore backend only to push and workflow_dispatch. Call it from one of those."
+              exit 1
+              ;;
+          esac
+
+          # vars resolve against the caller; report missing ones before any step uses them.
+          missing=()
+          for name in NV_VAULT_URL NVCR_VAULT_ROLE NVCR_VAULT_JWT_PATH \
+            NVCR_VAULT_NAMESPACE NVCR_VAULT_SECRET_PATH; do
+            [[ -n "${!name:-}" ]] || missing+=("$name")
+          done
+          if (( ${#missing[@]} > 0 )); then
+            echo "::error::Missing Actions variable(s): ${missing[*]}. They must be visible to the calling repository — ask the GitHub-First platform team to provision them for this organization."
+            exit 1
+          fi
+
+          # Quoted parts match literally, so the '.' in the host is not a wildcard. The path class
+          # excludes '@' and ':', so no tag can accompany the digest.
+          if [[ ! "$SCANNER_IMAGE_REF" =~ ^"$SCANNER_IMAGE_ALLOWED_REGISTRY"/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The scanner image must be an ${SCANNER_IMAGE_ALLOWED_REGISTRY} reference pinned by sha256 digest."
+            exit 1
+          fi
+          # teleport-actions/setup builds its download URL from this value.
+          if [[ "$CHARON_CLIENT_VERSION" != auto ]] \
+            && { [[ ! "$CHARON_CLIENT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][A-Za-z0-9.-]+)?$ ]] \
+              || [[ "$CHARON_CLIENT_VERSION" == *".."* ]]; }; then
+            echo "::error::CONTAINER_SCAN_TUNNEL_CLIENT_VERSION must be a bare semantic version, or unset to resolve it from the proxy."
+            exit 1
+          fi
+          # These values feed the tbot configuration and the loopback URL.
+          if [[ ! "$CHARON_PROXY_SERVER" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$ ]]; then
+            echo "::error::CHARON_PROXY_SERVER must be a host:port value."
+            exit 1
+          fi
+          proxy_port="${CHARON_PROXY_SERVER##*:}"
+          if (( 10#$proxy_port < 1 || 10#$proxy_port > 65535 )); then
+            echo "::error::CHARON_PROXY_SERVER must use a TCP port from 1 to 65535."
+            exit 1
+          fi
+          if [[ ! "$CHARON_JOIN_TOKEN" =~ ^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$ ]]; then
+            echo "::error::CHARON_JOIN_TOKEN must be a simple token name with no whitespace or control characters."
+            exit 1
+          fi
+          if [[ ! "$CHARON_APP_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::CHARON_APP_NAME must be a simple application name."
+            exit 1
+          fi
+          if [[ ! "$CHARON_LOCAL_PORT" =~ ^[0-9]{1,5}$ ]] \
+            || (( 10#$CHARON_LOCAL_PORT < 1024 || 10#$CHARON_LOCAL_PORT > 65535 )); then
+            echo "::error::CHARON_LOCAL_PORT must be an unprivileged TCP port from 1024 to 65535."
+            exit 1
+          fi
+          # Present only when the caller grants id-token: write.
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" \
+            || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::error::GitHub OIDC is unavailable. The caller must grant id-token: write."
+            exit 1
+          fi
+
+          if [[ ! "$INPUT_NSPECT_ID" =~ ^NSPECT-[A-Z0-9]{4}-[A-Z0-9]{4}$ ]]; then
+            echo "::error::nspect_id must be a valid nSpect ID (NSPECT-XXXX-XXXX, uppercase)."
+            exit 1
+          fi
+          case "$INPUT_FAILURE_POLICY" in strict|report-vulnerabilities) ;;
+            *) echo "::error::failure_policy must be strict or report-vulnerabilities."; exit 1 ;;
+          esac
+          if [[ ! "$INPUT_TIMEOUT_MINUTES" =~ ^[0-9]{1,3}$ ]] \
+            || (( 10#$INPUT_TIMEOUT_MINUTES < 10 || 10#$INPUT_TIMEOUT_MINUTES > 360 )); then
+            echo "::error::timeout_minutes must be a whole number of minutes from 10 to 360."
+            exit 1
+          fi
+
+          # anchorectl adds an image Anchore has not analysed only by tag, and skopeo refuses a
+          # reference that combines a tag and a digest.
+          if [[ "$INPUT_IMAGE_REF" == *@* ]]; then
+            echo "::error::image_ref must name a tag, not a digest: the scanner imports an image Anchore has not seen only by tag, and refuses a tag and a digest together. Pass registry/name:tag and promote the digests in scanned_digests."
+            exit 1
+          fi
+          host='([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9])(\.([a-zA-Z0-9]|[a-zA-Z0-9][a-zA-Z0-9-]*[a-zA-Z0-9]))*(:[0-9]+)?/'
+          component='[a-z0-9]+(([._]|__|[-]*)[a-z0-9]+)*'
+          image_ref_re="^(${host})?${component}(/${component})*:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}$"
+          if [[ ${#INPUT_IMAGE_REF} -gt 512 ]] || [[ ! "$INPUT_IMAGE_REF" =~ $image_ref_re ]]; then
+            echo "::error::image_ref must be an image reference with a tag, such as registry/name:tag."
+            exit 1
+          fi
+
+          python3 - <<'PY'
+          import json
+          import os
+
+          # The platforms the scanner CLI accepts.
+          supported = {
+              "linux/amd64", "linux/arm64", "linux/arm64/v8", "linux/arm/v5", "linux/arm/v6",
+              "linux/arm/v7", "linux/386", "linux/mips64le", "linux/ppc64le", "linux/riscv64",
+              "linux/s390x", "windows/amd64",
+          }
+
+          def fail(message):
+              raise SystemExit(f"::error::{message}")
+
+          try:
+              platforms = json.loads(os.environ["INPUT_PLATFORMS"])
+          except ValueError:
+              fail("platforms must be a JSON array of platform strings, e.g. [\"linux/amd64\"].")
+          if not isinstance(platforms, list) or not platforms \
+                  or not all(isinstance(item, str) for item in platforms):
+              fail("platforms must be a non-empty JSON array of platform strings.")
+          if len(platforms) > 8:
+              fail("platforms lists more than 8 platforms.")
+          if len(set(platforms)) != len(platforms):
+              fail("platforms must not repeat a platform.")
+          unsupported = sorted(item for item in platforms if item not in supported)
+          if unsupported:
+              fail("platforms has entries the scanner does not support: " + ", ".join(
+                  item[:40] for item in unsupported) + ".")
+          if os.environ["MATRIX_PLATFORM"] not in platforms:
+              fail("The matrix platform is not in the platforms input.")
+          PY
+
+          if [[ -n "$INPUT_REGISTRY" ]]; then
+            if [[ ${#INPUT_REGISTRY} -gt 253 ]] \
+              || [[ ! "$INPUT_REGISTRY" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*(:[0-9]{1,5})?$ ]]; then
+              echo "::error::registry must be a registry host, e.g. nvcr.io or ghcr.io."
+              exit 1
+            fi
+            if [[ "$HAS_REGISTRY_USERNAME" != true || "$HAS_REGISTRY_PASSWORD" != true ]]; then
+              echo "::error::registry needs both the registry_username and registry_password secrets."
+              exit 1
+            fi
+          elif [[ "$HAS_REGISTRY_USERNAME" == true || "$HAS_REGISTRY_PASSWORD" == true ]]; then
+            echo "::error::registry_username and registry_password need the registry input naming their host."
+            exit 1
+          fi
+
+          case "$INPUT_CI_EXPECTED_RESULT" in
+            '') ;;
+            policy-failure)
+              if [[ "$GITHUB_REPOSITORY" != NVIDIA/security-workflows ]]; then
+                echo "::error::ci_expected_result is reserved for NVIDIA/security-workflows self-tests."
+                exit 1
+              fi
+              ;;
+            *) echo "::error::ci_expected_result must be empty or policy-failure."; exit 1 ;;
+          esac
+
+          first_component="${INPUT_IMAGE_REF%%/*}"
+          if [[ "$INPUT_IMAGE_REF" == */* \
+            && ( "$first_component" == *.* || "$first_component" == *:* || "$first_component" == localhost ) ]]; then
+            image_registry="$first_component"
+          else
+            image_registry=docker.io
+          fi
+
+          # Job-private state, removed during cleanup.
+          work_dir="$RUNNER_TEMP/pulse-container-scan"
+          policy_dir="$RUNNER_TEMP/pulse-container-policy"
+          registry_auth_dir="$RUNNER_TEMP/pulse-container-registry-auth"
+          docker_config="$RUNNER_TEMP/pulse-container-docker"
+          install -d -m 700 "$work_dir" "$work_dir/output" "$work_dir/home" "$work_dir/tmp" \
+            "$policy_dir" "$registry_auth_dir" "$docker_config"
+          {
+            printf 'DOCKER_CONFIG=%s\n' "$docker_config"
+            printf 'PULSE_CONTAINER_WORK_DIR=%s\n' "$work_dir"
+            printf 'PULSE_CONTAINER_POLICY_DIR=%s\n' "$policy_dir"
+            printf 'PULSE_CONTAINER_REGISTRY_AUTH_DIR=%s\n' "$registry_auth_dir"
+          } >> "$GITHUB_ENV"
+
+          # Names this call's artifacts; the verdict job derives the same key from the inputs.
+          call_key="$(printf '%s\n%s\n%s\n' "$INPUT_IMAGE_REF" "$INPUT_PLATFORMS" "$INPUT_NSPECT_ID" \
+            | sha256sum | cut -c1-12)"
+          {
+            printf 'image_ref=%s\n' "$INPUT_IMAGE_REF"
+            printf 'platform=%s\n' "$MATRIX_PLATFORM"
+            printf 'platform_slug=%s\n' "${MATRIX_PLATFORM//\//-}"
+            printf 'image_registry=%s\n' "$image_registry"
+            printf 'call_key=%s\n' "$call_key"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Stage the ProdSec release policy
+        id: policy
+        run: |
+          set -euo pipefail
+          umask 077
+          policy="$PULSE_CONTAINER_POLICY_DIR/policy.json"
+          # Must stay byte-identical to ProdSec's prodsec_approved_release_policy.json in
+          # pstooling/container-scan-policy-documents; POLICY_SHA256 pins it.
+          cat > "$policy" <<'POLICY'
+          {
+              "id": "prodsec-approved-release-policy-bundle",
+              "mappings": [
+                  {
+                      "id": "70a60b83-ba8f-45b7-970a-c811be088a8c",
+                      "image": {
+                          "type": "tag",
+                          "value": "*"
+                      },
+                      "name": "default",
+                      "registry": "*",
+                      "repository": "*",
+                      "allowlist_ids": [
+                          "false-positives-development-headers"
+                      ],
+                      "rule_set_ids": [
+                          "prodsec-base-policy"
+                      ]
+                  }
+              ],
+              "name": "ProdSec Approved Release Policy",
+              "version": "2",
+              "denylisted_images": [],
+              "allowlisted_images": [],
+              "description": "Approved policies based on ProdSec guidance",
+              "allowlists": [
+                  {
+                      "id": "false-positives-development-headers",
+                      "items": [
+                          {
+                              "gate": "vulnerabilities",
+                              "id": "1409ebfd-7aec-44e8-bb27-73a3b97ba16b",
+                              "trigger_id": "*+linux-headers-*"
+                          },
+                          {
+                              "gate": "vulnerabilities",
+                              "id": "40d95b5e-f7e9-46ee-8d51-59996529ce29",
+                              "trigger_id": "*kernel-debug*"
+                          },
+                          {
+                              "gate": "vulnerabilities",
+                              "id": "8DC93FE4-871A-4904-9BB5-2CE37CDD44B7",
+                              "trigger_id": "*kernel-headers*"
+                          },
+                          {
+                              "gate": "vulnerabilities",
+                              "id": "45925fb3-c7ac-4ceb-9e9f-a6402f798f1f",
+                              "trigger_id": "*+*-dev"
+                          },
+                          {
+                              "gate": "vulnerabilities",
+                              "id": "7f8a9d30-192c-4d04-80d4-f7597c7e86d0",
+                              "trigger_id": "*dbus*"
+                          }
+                      ],
+                      "name": "Development OS Packages",
+                      "version": "2",
+                      "description": "Anchore example of allowlisting known derived packages that contain only development headers but may trigger as vulnerable as they are associated with the packages that contain the software itself"
+                  }
+              ],
+              "rule_sets": [
+                  {
+                      "id": "prodsec-base-policy",
+                      "name": "Base Policy",
+                      "rules": [
+                          {
+                              "action": "WARN",
+                              "gate": "vulnerabilities",
+                              "id": "61e45da66-17b0-473f-959d-826fbe38fbd2",
+                              "params": [
+                                  {
+                                      "name": "package_type",
+                                      "value": "all"
+                                  },
+                                  {
+                                      "name": "severity_comparison",
+                                      "value": "="
+                                  },
+                                  {
+                                      "name": "severity",
+                                      "value": "low"
+                                  }
+                              ],
+                              "trigger": "package"
+                          },
+                          {
+                              "action": "WARN",
+                              "gate": "vulnerabilities",
+                              "id": "6063fdde-b1c5-46af-973a-915739451ac4",
+                              "params": [
+                                  {
+                                      "name": "package_type",
+                                      "value": "all"
+                                  },
+                                  {
+                                      "name": "severity_comparison",
+                                      "value": "="
+                                  },
+                                  {
+                                      "name": "severity",
+                                      "value": "medium"
+                                  }
+                              ],
+                              "trigger": "package"
+                          },
+                          {
+                              "action": "STOP",
+                              "gate": "vulnerabilities",
+                              "id": "b30e8abc-444f-45b1-8a37-55be1b8c8bb5",
+                              "params": [
+                                  {
+                                      "name": "package_type",
+                                      "value": "all"
+                                  },
+                                  {
+                                      "name": "severity_comparison",
+                                      "value": ">"
+                                  },
+                                  {
+                                      "name": "severity",
+                                      "value": "medium"
+                                  }
+                              ],
+                              "trigger": "package"
+                          },
+                          {
+                              "action": "WARN",
+                              "gate": "vulnerabilities",
+                              "id": "b7f55db3-a3ab-49f9-830a-c77baa38399c",
+                              "params": [],
+                              "trigger": "kev_list"
+                          }
+
+                      ],
+                      "version": "2",
+                      "description": "Base policy for a basic severity check in vulns."
+                  }
+              ]
+          }
+          POLICY
+          actual="$(sha256sum "$policy" | cut -d' ' -f1)"
+          if [[ "$actual" != "$POLICY_SHA256" ]]; then
+            echo "::error::The embedded ProdSec release policy does not match its pinned SHA-256 (got ${actual})."
+            exit 1
+          fi
+          chmod 0444 "$policy"
+          printf 'sha256=%s\n' "$actual" >> "$GITHUB_OUTPUT"
+
+      - name: Write registry credentials for the scanned image
+        id: registry
+        env:
+          IMAGE_REGISTRY: ${{ steps.contract.outputs.image_registry }}
+          INPUT_REGISTRY: ${{ inputs.registry }}
+          REGISTRY_USERNAME: ${{ secrets.registry_username }}
+          REGISTRY_PASSWORD: ${{ secrets.registry_password }}
+          JOB_TOKEN_USER: ${{ github.actor }}
+          JOB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          umask 077
+          auth_file="$PULSE_CONTAINER_REGISTRY_AUTH_DIR/config.json"
+          jq -n '{auths: {}}' > "$auth_file"
+
+          # add_auth <registry> <user> <credential>
+          add_auth() {
+            local registry="$1" auth
+            auth="$(printf '%s:%s' "$2" "$3" | base64 -w 0)"
+            echo "::add-mask::$auth"
+            DOCKER_AUTH="$auth" jq --arg registry "$registry" \
+              '.auths += {($registry): {auth: $ENV.DOCKER_AUTH}}' "$auth_file" > "$auth_file.tmp"
+            mv "$auth_file.tmp" "$auth_file"
+          }
+
+          if [[ -n "$INPUT_REGISTRY" ]]; then
+            add_auth "$INPUT_REGISTRY" "$REGISTRY_USERNAME" "$REGISTRY_PASSWORD"
+          fi
+          # The job token is used only for an image on ghcr.io and never replaces caller credentials.
+          if [[ "$IMAGE_REGISTRY" == ghcr.io && "$INPUT_REGISTRY" != ghcr.io && -n "$JOB_TOKEN" ]]; then
+            add_auth ghcr.io "$JOB_TOKEN_USER" "$JOB_TOKEN"
+          fi
+          chmod 600 "$auth_file"
+          printf 'hosts=%s\n' "$(jq -r '.auths | keys | join(",")' "$auth_file")" >> "$GITHUB_OUTPUT"
+
+      - name: Import nvcr.io credentials from Vault
+        uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b  # v3.4.0
+        with:
+          url: ${{ vars.NV_VAULT_URL }}
+          role: ${{ vars.NVCR_VAULT_ROLE }}
+          method: jwt
+          path: ${{ vars.NVCR_VAULT_JWT_PATH }}
+          jwtGithubAudience: https://token.actions.githubusercontent.com
+          namespace: ${{ vars.NVCR_VAULT_NAMESPACE }}
+          secrets: |
+            ${{ vars.NVCR_VAULT_SECRET_PATH }} username | NVCR_IO_USERNAME ;
+            ${{ vars.NVCR_VAULT_SECRET_PATH }} password | NVCR_IO_PASSWORD
+
+      - name: Log in to nvcr.io
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0  # v4.4.0
+        with:
+          registry: nvcr.io
+          username: ${{ env.NVCR_IO_USERNAME }}
+          password: ${{ env.NVCR_IO_PASSWORD }}
+          logout: false
+
+      - name: Pull Pulse container scanner image
+        id: image
+        run: |
+          set -euo pipefail
+          docker pull "$SCANNER_IMAGE_REF" >/dev/null
+          # Record the digest from the pulled image itself, not only from the reference.
+          digest="${SCANNER_IMAGE_REF##*@}"
+          repo_digests="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$SCANNER_IMAGE_REF")"
+          if ! grep -qxF "${SCANNER_IMAGE_REF%@*}@${digest}" <<< "$repo_digests"; then
+            echo "::error::The pulled scanner image does not carry the pinned digest ${digest}."
+            exit 1
+          fi
+          printf 'digest=%s\n' "$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Log out of nvcr.io
+        if: always()
+        run: docker logout nvcr.io >/dev/null 2>&1 || true
+
+      - name: Install Charon tunnel client
+        uses: teleport-actions/setup@b638ff596557cc3959eb6b5287d5e58e0c8ac6a6  # v1
+        with:
+          version: ${{ env.CHARON_CLIENT_VERSION }}
+          # Lets version: auto resolve the client version from the proxy.
+          proxy: ${{ env.CHARON_PROXY_SERVER }}
+
+      - name: Start Charon loopback tunnel
+        run: |
+          set -euo pipefail
+          umask 077
+          tbot_config="$(mktemp "${RUNNER_TEMP}/pulse-container-tbot.XXXXXX.yaml")"
+          tbot_log="$(mktemp "${RUNNER_TEMP}/pulse-container-tbot.XXXXXX.log")"
+          cat > "$tbot_config" <<EOF
+          version: v2
+          proxy_server: $CHARON_PROXY_SERVER
+          onboarding:
+            join_method: github
+            token: $CHARON_JOIN_TOKEN
+          storage:
+            type: memory
+          outputs: []
+          services:
+            - type: application-tunnel
+              app_name: $CHARON_APP_NAME
+              listen: tcp://127.0.0.1:$CHARON_LOCAL_PORT
+          EOF
+
+          tbot start -c "$tbot_config" > "$tbot_log" 2>&1 &
+          tbot_pid=$!
+          {
+            printf 'PULSE_CONTAINER_TBOT_CONFIG=%s\n' "$tbot_config"
+            printf 'PULSE_CONTAINER_TBOT_LOG=%s\n' "$tbot_log"
+            printf 'PULSE_CONTAINER_TBOT_PID=%s\n' "$tbot_pid"
+          } >> "$GITHUB_ENV"
+
+          for _ in {1..30}; do
+            if curl --fail --silent --show-error \
+              "http://127.0.0.1:${CHARON_LOCAL_PORT}/ready" >/dev/null; then
+              exit 0
+            fi
+            if ! kill -0 "$tbot_pid" 2>/dev/null; then
+              echo "::error::The Charon tunnel exited before it became ready."
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "::error::The Charon tunnel did not become ready within 30 seconds."
+          exit 1
+
+      - name: Pulse container scan
+        id: scanner
+        env:
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          IMAGE_REF: ${{ steps.contract.outputs.image_ref }}
+          PLATFORM: ${{ steps.contract.outputs.platform }}
+          PLATFORM_SLUG: ${{ steps.contract.outputs.platform_slug }}
+          CALL_KEY: ${{ steps.contract.outputs.call_key }}
+        run: |
+          set -euo pipefail
+          umask 077
+          raw_log="$(mktemp "${RUNNER_TEMP}/pulse-container-scanner.XXXXXX.log")"
+          container_name="pulse-container-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}-${CALL_KEY}-${PLATFORM_SLUG}"
+          {
+            printf 'PULSE_CONTAINER_RAW_LOG=%s\n' "$raw_log"
+            printf 'PULSE_CONTAINER_CONTAINER=%s\n' "$container_name"
+          } >> "$GITHUB_ENV"
+
+          # -n and -p are global flags and precede the subcommand; --output-dir is parsed only in
+          # its '=' form.
+          command=(
+            pulse-cli -n "$INPUT_NSPECT_ID" -p /policy/policy.json
+            scan-image
+            --prp "http://127.0.0.1:${CHARON_LOCAL_PORT}"
+            -i "$IMAGE_REF"
+            --platform "$PLATFORM"
+            --sbom cyclonedx-json
+            --ignore-base-vulns=false
+            --govready=false
+            -o
+            --output-dir=.
+          )
+
+          # The container holds the OIDC request credentials, so it runs unprivileged as this user.
+          # skopeo reads REGISTRY_AUTH_FILE and anchorectl reads DOCKER_CONFIG.
+          docker create \
+            --name "$container_name" \
+            --network host \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            --user "$(id -u):$(id -g)" \
+            --workdir /scan/output \
+            --env ACTIONS_ID_TOKEN_REQUEST_URL \
+            --env ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            --env HOME=/scan/home \
+            --env TMPDIR=/scan/tmp \
+            --env REGISTRY_AUTH_FILE=/registry-auth/config.json \
+            --env DOCKER_CONFIG=/registry-auth \
+            --volume "$PULSE_CONTAINER_WORK_DIR:/scan" \
+            --volume "$PULSE_CONTAINER_REGISTRY_AUTH_DIR:/registry-auth:ro" \
+            --volume "$PULSE_CONTAINER_POLICY_DIR:/policy:ro" \
+            "$SCANNER_IMAGE_REF" \
+            "${command[@]}" >/dev/null
+
+          set +e
+          docker start --attach "$container_name" > "$raw_log" 2>&1
+          scanner_status=$?
+          set -e
+          printf 'exit_code=%s\n' "$scanner_status" >> "$GITHUB_OUTPUT"
+
+      # Exit 255 reports failed global content checks; exit 1 reports a failed policy and every
+      # error. A result stands only where the exit code, the CLI message and the reports agree.
+      - name: Classify scan result
+        id: classify
+        if: always() && steps.scanner.outputs.exit_code != ''
+        env:
+          SCANNER_EXIT: ${{ steps.scanner.outputs.exit_code }}
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          INPUT_UPLOAD_REPORT: ${{ inputs.upload_report }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import base64
+          import json
+          import os
+          import re
+          import secrets
+          import shutil
+          from pathlib import Path
+
+          work_dir = Path(os.environ["PULSE_CONTAINER_WORK_DIR"])
+          output_dir = work_dir / "output"
+          status = int(os.environ["SCANNER_EXIT"])
+          raw = Path(os.environ["PULSE_CONTAINER_RAW_LOG"]).read_text(encoding="utf-8", errors="replace")
+          lowered = raw.lower()
+
+          def read_json(name):
+              path = output_dir / name
+              if path.is_symlink() or not path.is_file():
+                  return None
+              try:
+                  return json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  return None
+
+          policy = read_json("policy_evaluation.json")
+          value = policy.get("pulse_eval_status") if isinstance(policy, dict) else None
+          policy_status = value.strip().lower() if isinstance(value, str) else ""
+          if not re.fullmatch(r"[a-z]{1,16}", policy_status):
+              policy_status = ""
+
+          global_eval = read_json("global_policy_evaluation.json")
+          global_status = ""
+          if isinstance(global_eval, dict):
+              evaluations = global_eval.get("evaluations")
+              if isinstance(evaluations, list) and evaluations and isinstance(evaluations[0], dict) \
+                      and isinstance(evaluations[0].get("status"), str):
+                  global_status = evaluations[0]["status"].strip().lower()
+          if not re.fullmatch(r"[a-z]{1,16}", global_status):
+              global_status = ""
+
+          def evaluation_errors(document):
+              found = []
+              evaluations = document.get("evaluations") if isinstance(document, dict) else None
+              for evaluation in evaluations if isinstance(evaluations, list) else ():
+                  problems = evaluation.get("evaluation_problems") if isinstance(evaluation, dict) else None
+                  for problem in problems if isinstance(problems, list) else ():
+                      if isinstance(problem, dict) \
+                              and str(problem.get("severity") or "error").strip().lower() == "error":
+                          found.append(problem)
+              return found
+
+          # pulse-cli passes the release policy even when Anchore reports an evaluation error.
+          evaluation_problems = evaluation_errors(policy) + evaluation_errors(global_eval)
+          problem_text = ""
+          if evaluation_problems:
+              first = evaluation_problems[0]
+              problem_text = re.sub(r"[^A-Za-z0-9 ._:;,'()/-]", "",
+                                    f"{first.get('problem_type') or 'unknown'}: {first.get('details') or ''}")[:200]
+
+          vulns = read_json("vulns.json")
+          digest = ""
+          counts = {}
+          blocking = []
+          safe = re.compile(r"[^A-Za-z0-9._:+~/@-]")
+          if isinstance(vulns, dict):
+              candidate = vulns.get("image_digest")
+              if isinstance(candidate, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", candidate):
+                  digest = candidate
+              raw_counts = vulns.get("vuln_counts")
+              if isinstance(raw_counts, dict):
+                  for key, name in (("Critical", "critical"), ("High", "high"), ("Medium", "medium"),
+                                    ("Low", "low"), ("RequiresAction", "requires_action")):
+                      count = raw_counts.get(key)
+                      counts[name] = count if isinstance(count, int) and count >= 0 else 0
+              items = vulns.get("vulnerabilities")
+              if isinstance(items, list):
+                  for item in items:
+                      if isinstance(item, dict) and item.get("requires_action") is True:
+                          blocking.append(tuple(
+                              safe.sub("", str(item.get(field) or ""))[:80] or "-"
+                              for field in ("vuln", "severity", "package_name", "package_version", "fix")))
+
+          if status == 255 and global_status == "fail" and "global content checks failed!" in lowered:
+              result = "content-check-failure"
+          elif status == 1 and policy_status == "fail" and global_status == "pass" \
+                  and "policy evaluation failed!" in lowered:
+              result = "policy-failure"
+          elif status == 0 and policy_status in ("pass", "warn") and global_status == "pass":
+              result = "success"
+          else:
+              result = "infrastructure-failure"
+
+          category = "none"
+          if evaluation_problems:
+              result, category = "infrastructure-failure", "evaluation-error"
+          elif result != "infrastructure-failure" and not digest:
+              result, category = "infrastructure-failure", "report-incomplete"
+          elif result == "infrastructure-failure":
+              if re.search(r"^panic: ", lowered, re.MULTILINE):
+                  category = "scanner-crashed"
+              elif "no space left on device" in lowered:
+                  category = "disk-full"
+              elif re.search(r"\b40[13]\b|forbidden|ep-10700", lowered) \
+                      and re.search(r"anchore|charon|nspect", lowered):
+                  category = "access-denied"
+              elif "manifest unknown" in lowered or "name unknown" in lowered:
+                  category = "image-not-found"
+              elif "error while verifying access for image" in lowered or "unauthorized" in lowered \
+                      or "requested access to the resource is denied" in lowered:
+                  category = "registry-access-denied"
+              elif any(marker in lowered for marker in (
+                      "unknown command", "unknown flag", "unknown shorthand flag")):
+                  category = "scanner-version-unsupported"
+              elif status == 0:
+                  category = "report-incomplete"
+              else:
+                  category = "scanner-error"
+
+          cached = "image digest has already been scanned by anchore" in lowered
+          scanner_version = "unavailable"
+          try:
+              cli_log = (output_dir / "pulse-cli.log").read_text(encoding="utf-8", errors="replace")
+          except OSError:
+              cli_log = ""
+          for line in cli_log.splitlines():
+              try:
+                  entry = json.loads(line)
+              except ValueError:
+                  continue
+              candidate = str(entry.get("versionCLI", "")) if isinstance(entry, dict) else ""
+              if re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", candidate):
+                  scanner_version = candidate
+
+          if blocking:
+              lines = ["", "### Findings that require action", "",
+                       "| Vulnerability | Severity | Package | Version | Fix |", "| --- | --- | --- | --- | --- |"]
+              lines += ["| " + " | ".join(row) + " |" for row in blocking[:25]]
+              if len(blocking) > 25:
+                  lines.append(f"\n{len(blocking) - 25} more in vulns.json (upload_report: true).")
+              (work_dir / "blocking.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          # Registry credentials are redacted in both their encoded and decoded forms.
+          registry_secrets = []
+          auth_file = Path(os.environ["PULSE_CONTAINER_REGISTRY_AUTH_DIR"]) / "config.json"
+          try:
+              auths = json.loads(auth_file.read_text(encoding="utf-8")).get("auths", {})
+          except (OSError, ValueError, AttributeError):
+              auths = {}
+          for entry in auths.values() if isinstance(auths, dict) else ():
+              encoded = entry.get("auth", "") if isinstance(entry, dict) else ""
+              if encoded:
+                  registry_secrets.append(encoded)
+                  try:
+                      registry_secrets.append(base64.b64decode(encoded).decode("utf-8", "replace").partition(":")[2])
+                  except ValueError:
+                      pass
+          redacted_values = [value for value in (
+              os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN", ""),
+              os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL", ""),
+              os.environ.get("INPUT_NSPECT_ID", ""),
+              os.environ.get("SCANNER_IMAGE_REF", ""),
+              *registry_secrets,
+          ) if value]
+
+          secret_key = (
+              r"(?:authorization|proxy[_ .-]?authorization|cookie|set[_ .-]?cookie|"
+              r"x-charon-gha-token|x-authorization-pss|"
+              r"(?:[a-z0-9_-]+[.])?api[._ -]?token|access[._ -]?token|id[._ -]?token|"
+              r"ssa[._ -]?token|client[._ -]?secret|password)"
+          )
+          auth_scheme = r"(?:basic|bearer|token)"
+          signed_url_key = (
+              r"(?:token|access_token|id_token|jwt|sig|signature|key|secret|"
+              r"x-amz-(?:signature|credential|security-token)|"
+              r"x-goog-(?:signature|credential)|x-ms-(?:sig|signature|se))"
+          )
+          jwt = (r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\."
+                 r"[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])")
+          # The key-value pattern precedes those that write "[REDACTED]": its value stops at "]",
+          # so it would otherwise turn "[REDACTED]" into "[REDACTED]]".
+          patterns = (
+              (re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]"), ""),
+              (re.compile(rf"(?i)((?:--)?[\"']?{secret_key}[\"']?\s*[:=]\s*"
+                          rf"[\"']?(?:{auth_scheme}\s+)?)[^\s\"',;}}\]]+"), r"\1[REDACTED]"),
+              (re.compile(rf"(?im)^([ \t]*(?:proxy[-_ .]?)?authorization[ \t]*[:=][ \t]*"
+                          rf"{auth_scheme}[ \t]+)[^\r\n]+"), r"\1[REDACTED]"),
+              (re.compile(r"(?im)^([ \t]*(?:cookie|set-cookie)[ \t]*[:=][ \t]*)[^\r\n]+"),
+               r"\1[REDACTED]"),
+              (re.compile(jwt), "[REDACTED_JWT]"),
+              (re.compile(r"(?i)\b(basic|bearer|token)\s+[A-Za-z0-9._~+/=-]+"), r"\1 [REDACTED]"),
+              (re.compile(rf"(?i)([?&]{signed_url_key}=)[^&#\s\"'<>)]+"), r"\1[REDACTED]"),
+              (re.compile(r"(?i)(https?://)[^/@\s:]+:[^/@\s]+@"), r"\1[REDACTED]@"),
+          )
+          residual_patterns = (
+              re.compile(jwt),
+              re.compile(rf"(?im)^[ \t]*(?:proxy[-_ .]?)?authorization[ \t]*[:=][ \t]*"
+                         rf"{auth_scheme}(?![ \t]+\[REDACTED\])[ \t]+\S"),
+              re.compile(rf"(?i)[?&]{signed_url_key}=(?!\[REDACTED\])[^&#\s\"'<>)]+"),
+          )
+
+          def sanitize(text):
+              for value in redacted_values:
+                  text = text.replace(value, "[REDACTED]")
+              for pattern, replacement in patterns:
+                  text = pattern.sub(replacement, text)
+              if any(pattern.search(text) for pattern in residual_patterns):
+                  return ("Sanitized scanner output suppressed: credential-shaped content "
+                          "remained after redaction.\n")
+              limit = 2_000_000
+              if len(text) > limit:
+                  half = limit // 2
+                  text = text[:half] + "\n[... sanitized log truncated ...]\n" + text[-half:]
+              return text
+
+          diagnostics = work_dir / "diagnostics"
+          if result != "success":
+              diagnostics.mkdir(mode=0o700, exist_ok=True)
+              scanner_output = sanitize(raw)
+              for name, text in (("scanner-output.log", scanner_output),
+                                 ("pulse-cli.sanitized.log", sanitize(cli_log))):
+                  destination = diagnostics / name
+                  destination.write_text(text, encoding="utf-8")
+                  destination.chmod(0o600)
+              lines = scanner_output.splitlines()
+              if category == "evaluation-error":
+                  print(f"::error::Anchore evaluation problem: {problem_text.replace('%', '%25')}")
+              elif result == "infrastructure-failure":
+                  excerpt = next((line.strip() for line in lines
+                                  if line.strip().lower().startswith(("error", "✘", "panic:"))), "")
+                  excerpt = excerpt or next((line.strip() for line in reversed(lines) if line.strip()), "")
+                  if excerpt:
+                      print(f"::error::Scanner: {excerpt[:500].replace('%', '%25')}")
+              # Disable workflow commands while printing scanner output.
+              stop_token = secrets.token_hex(16)
+              print("::group::Sanitized scanner output (last 40 lines)")
+              print(f"::stop-commands::{stop_token}")
+              print("\n".join(lines[-40:]))
+              print(f"::{stop_token}::")
+              print("::endgroup::")
+
+          # Written only on request, with the nSpect ID redacted; withheld if credential-shaped content
+          # remains.
+          report_ready = False
+          if os.environ["INPUT_UPLOAD_REPORT"] == "true" \
+                  and (result != "infrastructure-failure" or category == "evaluation-error"):
+              nspect_id = os.environ.get("INPUT_NSPECT_ID", "")
+              reports = work_dir / "reports"
+              reports.mkdir(mode=0o700, exist_ok=True)
+              texts = {}
+              for name in ("vulns.json", "licenses.json", "cyclonedx_sbom.json",
+                           "policy_evaluation.json", "global_policy_evaluation.json"):
+                  path = output_dir / name
+                  if path.is_file() and not path.is_symlink():
+                      text = path.read_text(encoding="utf-8", errors="replace")
+                      texts[name] = text.replace(nspect_id, "[REDACTED]") if nspect_id else text
+              if any(pattern.search(text) for text in texts.values() for pattern in residual_patterns):
+                  print("::warning::A scan report carries credential-shaped content, so the reports are withheld from the artifact. The result is unaffected.")
+                  shutil.rmtree(reports)
+              else:
+                  for name, text in texts.items():
+                      destination = reports / name
+                      destination.write_text(text, encoding="utf-8")
+                      destination.chmod(0o600)
+                  report_ready = bool(texts)
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"scan_result={result}\n")
+              output.write(f"diagnostic_category={category}\n")
+              output.write(f"digest={digest}\n")
+              output.write(f"policy_status={policy_status}\n")
+              output.write(f"global_policy_status={global_status}\n")
+              output.write(f"counts={json.dumps(counts, sort_keys=True, separators=(',', ':'))}\n")
+              output.write(f"cached={'true' if cached else 'false'}\n")
+              output.write(f"scanner_version={scanner_version}\n")
+              output.write(f"blocking_count={len(blocking)}\n")
+              output.write(f"report_ready={'true' if report_ready else 'false'}\n")
+          PY
+
+      - name: Record platform result
+        id: record
+        if: always() && steps.contract.outcome == 'success'
+        env:
+          PLATFORM: ${{ steps.contract.outputs.platform }}
+          PLATFORM_SLUG: ${{ steps.contract.outputs.platform_slug }}
+          SCAN_RESULT: ${{ steps.classify.outputs.scan_result }}
+          DIAGNOSTIC_CATEGORY: ${{ steps.classify.outputs.diagnostic_category }}
+          DIGEST: ${{ steps.classify.outputs.digest }}
+          SCANNER_EXIT: ${{ steps.scanner.outputs.exit_code }}
+          POLICY_STATUS: ${{ steps.classify.outputs.policy_status }}
+          GLOBAL_POLICY_STATUS: ${{ steps.classify.outputs.global_policy_status }}
+          COUNTS: ${{ steps.classify.outputs.counts }}
+          CACHED: ${{ steps.classify.outputs.cached }}
+          SCANNER_VERSION: ${{ steps.classify.outputs.scanner_version }}
+          SCANNER_DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          result_dir="$RUNNER_TEMP/pulse-container-result"
+          # Not install(1): teleport-actions/setup puts a root-only install script first on PATH.
+          mkdir -p "$result_dir"
+          chmod 700 "$result_dir"
+          RESULT_DIR="$result_dir" python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          result = os.environ.get("SCAN_RESULT", "")
+          category = os.environ.get("DIAGNOSTIC_CATEGORY", "")
+          if not result:
+              result, category = "infrastructure-failure", "scan-not-run"
+          try:
+              counts = json.loads(os.environ.get("COUNTS") or "{}")
+          except ValueError:
+              counts = {}
+          record = {
+              "platform": os.environ["PLATFORM"],
+              "digest": os.environ.get("DIGEST", ""),
+              "scan_result": result,
+              "scanner_exit_code": os.environ.get("SCANNER_EXIT", ""),
+              "policy_status": os.environ.get("POLICY_STATUS", ""),
+              "global_policy_status": os.environ.get("GLOBAL_POLICY_STATUS", ""),
+              "diagnostic_category": category or "none",
+              "counts": counts if isinstance(counts, dict) else {},
+              "cached": os.environ.get("CACHED") == "true",
+              "scanner_version": os.environ.get("SCANNER_VERSION", "") or "unavailable",
+              "scanner_image_digest": os.environ.get("SCANNER_DIGEST", ""),
+          }
+          destination = Path(os.environ["RESULT_DIR"]) / (os.environ["PLATFORM_SLUG"] + ".json")
+          destination.write_text(json.dumps(record, sort_keys=True) + "\n", encoding="utf-8")
+          PY
+
+      - name: Upload platform result
+        if: always() && steps.record.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pulse-container-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.contract.outputs.call_key }}-${{ steps.contract.outputs.platform_slug }}
+          path: ${{ runner.temp }}/pulse-container-result
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Write scan summary
+        if: always()
+        env:
+          SCAN_RESULT: ${{ steps.classify.outputs.scan_result || 'unavailable' }}
+          FAILURE_POLICY: ${{ inputs.failure_policy }}
+          IMAGE_REF: ${{ steps.contract.outputs.image_ref || 'unavailable' }}
+          PLATFORM: ${{ steps.contract.outputs.platform || 'unavailable' }}
+          DIGEST: ${{ steps.classify.outputs.digest || 'unavailable' }}
+          POLICY_STATUS: ${{ steps.classify.outputs.policy_status || 'unavailable' }}
+          GLOBAL_POLICY_STATUS: ${{ steps.classify.outputs.global_policy_status || 'unavailable' }}
+          COUNTS: ${{ steps.classify.outputs.counts || 'unavailable' }}
+          CACHED: ${{ steps.classify.outputs.cached || 'unavailable' }}
+          SCANNER_VERSION: ${{ steps.classify.outputs.scanner_version || 'unavailable' }}
+          SCANNER_EXIT: ${{ steps.scanner.outputs.exit_code || 'unavailable' }}
+          SCANNER_DIGEST: ${{ steps.image.outputs.digest || 'unavailable' }}
+          POLICY_SHA256: ${{ steps.policy.outputs.sha256 || 'unavailable' }}
+          DIAGNOSTIC_CATEGORY: ${{ steps.classify.outputs.diagnostic_category || 'unavailable' }}
+        run: |
+          {
+            echo "## Container scan (Pulse) — ${PLATFORM}"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Result | $SCAN_RESULT |"
+            echo "| Failure policy | $FAILURE_POLICY |"
+            echo "| Image reference | \`$IMAGE_REF\` |"
+            echo "| Scanned digest | \`$DIGEST\` |"
+            echo "| Vulnerability policy (ProdSec release) | $POLICY_STATUS |"
+            echo "| Global content checks | $GLOBAL_POLICY_STATUS |"
+            echo "| Vulnerability counts | \`$COUNTS\` |"
+            echo "| Analysis reused from Anchore | $CACHED |"
+            echo "| Policy SHA-256 | \`$POLICY_SHA256\` |"
+            echo "| Scanner version | $SCANNER_VERSION |"
+            echo "| Scanner image digest | \`$SCANNER_DIGEST\` |"
+            echo "| Scanner exit code | $SCANNER_EXIT |"
+            echo "| Status-only diagnostic | $DIAGNOSTIC_CATEGORY |"
+            if [[ -n "${PULSE_CONTAINER_WORK_DIR:-}" && -f "$PULSE_CONTAINER_WORK_DIR/blocking.md" ]]; then
+              cat "$PULSE_CONTAINER_WORK_DIR/blocking.md"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload scan reports
+        if: always() && inputs.upload_report && steps.classify.outputs.report_ready == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pulse-container-scan-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.contract.outputs.call_key }}-${{ steps.contract.outputs.platform_slug }}
+          path: ${{ runner.temp }}/pulse-container-scan/reports
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Upload sanitized failure diagnostics
+        if: always() && steps.classify.outputs.scan_result == 'infrastructure-failure'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: pulse-container-scan-failure-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.contract.outputs.call_key }}-${{ steps.contract.outputs.platform_slug }}
+          path: ${{ runner.temp }}/pulse-container-scan/diagnostics
+          if-no-files-found: warn
+          retention-days: 3
+
+      - name: Enforce platform result
+        if: always()
+        env:
+          FAILURE_POLICY: ${{ inputs.failure_policy }}
+          SCANNER_EXIT: ${{ steps.scanner.outputs.exit_code || '' }}
+          SCAN_RESULT: ${{ steps.classify.outputs.scan_result || '' }}
+          DIAGNOSTIC_CATEGORY: ${{ steps.classify.outputs.diagnostic_category || 'unavailable' }}
+          BLOCKING_COUNT: ${{ steps.classify.outputs.blocking_count || '0' }}
+          PLATFORM: ${{ matrix.platform }}
+          CI_EXPECTED_RESULT: ${{ inputs.ci_expected_result }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SCANNER_EXIT" || -z "$SCAN_RESULT" ]]; then
+            echo "::error::The ${PLATFORM} scan did not run to completion — no classified result was recorded."
+            exit 1
+          fi
+          if [[ -n "$CI_EXPECTED_RESULT" ]]; then
+            if [[ "$GITHUB_REPOSITORY" != NVIDIA/security-workflows ]]; then
+              echo "::error::ci_expected_result is reserved for NVIDIA/security-workflows self-tests."
+              exit 1
+            fi
+            if [[ "$SCAN_RESULT" == "$CI_EXPECTED_RESULT" ]]; then
+              echo "::notice::Self-test: ${PLATFORM} returned the expected ${CI_EXPECTED_RESULT} (${BLOCKING_COUNT} finding(s) require action)."
+              exit 0
+            fi
+            echo "::error::Self-test expected ${CI_EXPECTED_RESULT} for ${PLATFORM}; got ${SCAN_RESULT} (${DIAGNOSTIC_CATEGORY})."
+            exit 1
+          fi
+          case "$SCAN_RESULT" in
+            success)
+              echo "::notice::Pulse container scan passed for ${PLATFORM}."
+              ;;
+            policy-failure)
+              if [[ "$FAILURE_POLICY" == report-vulnerabilities ]]; then
+                echo "::warning::Pulse container scan: ${PLATFORM} fails the ProdSec release policy (${BLOCKING_COUNT} finding(s) require action). It does not block under failure_policy=report-vulnerabilities; a release gate must use strict."
+                exit 0
+              fi
+              echo "::error::Pulse container scan: ${PLATFORM} fails the ProdSec release policy (${BLOCKING_COUNT} finding(s) require action)."
+              exit 1
+              ;;
+            content-check-failure)
+              echo "::error::Pulse container scan: ${PLATFORM} fails ProdSec's global content checks (see global_policy_evaluation.json). Blocks under every failure_policy."
+              exit 1
+              ;;
+            infrastructure-failure)
+              case "$DIAGNOSTIC_CATEGORY" in
+                evaluation-error)
+                  echo "::error::Anchore could not complete the policy evaluation for ${PLATFORM} (evaluation-error), so no verdict stands. It is not a finding in the image: report it to Pulse with the scan reports (upload_report: true)."
+                  ;;
+                access-denied)
+                  echo "::error::Pulse container scan was refused access for ${PLATFORM} (access-denied). ${GITHUB_REPOSITORY}'s Charon tenant must list the calling ref and grant the pulse-anchore routes, including the import routes, plus nSpect's ID lookup."
+                  ;;
+                disk-full)
+                  echo "::error::Pulse container scan ran out of disk for ${PLATFORM} while pulling the image's layers (disk-full). Use a runner with more disk."
+                  ;;
+                image-not-found)
+                  echo "::error::Pulse container scan could not find ${PLATFORM} of the image (image-not-found). Check image_ref and platforms."
+                  ;;
+                registry-access-denied)
+                  echo "::error::Pulse container scan could not pull the image for ${PLATFORM} (registry-access-denied). Grant packages: read for ghcr.io, or pass registry, registry_username and registry_password."
+                  ;;
+                *)
+                  echo "::error::Pulse container scan did not complete for ${PLATFORM} (${DIAGNOSTIC_CATEGORY}). See the sanitized scanner output in the classify step."
+                  ;;
+              esac
+              exit 1
+              ;;
+            *)
+              echo "::error::Pulse container scan returned an unrecognized result '${SCAN_RESULT}' for ${PLATFORM}."
+              exit 1
+              ;;
+          esac
+
+      - name: Remove temporary scanner state
+        if: always()
+        run: |
+          if [[ -n "${PULSE_CONTAINER_TBOT_PID:-}" ]]; then
+            kill "$PULSE_CONTAINER_TBOT_PID" 2>/dev/null || true
+            wait "$PULSE_CONTAINER_TBOT_PID" 2>/dev/null || true
+          fi
+          [[ -z "${PULSE_CONTAINER_CONTAINER:-}" ]] \
+            || docker rm --force "$PULSE_CONTAINER_CONTAINER" >/dev/null 2>&1 || true
+          docker image rm --force "$SCANNER_IMAGE_REF" >/dev/null 2>&1 || true
+          rm -f "${PULSE_CONTAINER_TBOT_CONFIG:-}" "${PULSE_CONTAINER_TBOT_LOG:-}" "${PULSE_CONTAINER_RAW_LOG:-}"
+          for dir in "${DOCKER_CONFIG:-}" "${PULSE_CONTAINER_REGISTRY_AUTH_DIR:-}" \
+            "${PULSE_CONTAINER_POLICY_DIR:-}" "${PULSE_CONTAINER_WORK_DIR:-}"; do
+            [[ -n "$dir" && "$dir" == "$RUNNER_TEMP/"* ]] && rm -rf "$dir"
+          done
+          true
+
+  pulse-container:
+    name: pulse-container
+    needs: scan
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    permissions: {}
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      scan_result: ${{ steps.aggregate.outputs.scan_result }}
+      results: ${{ steps.aggregate.outputs.results }}
+      scanned_digests: ${{ steps.aggregate.outputs.scanned_digests }}
+      platform_count: ${{ steps.aggregate.outputs.platform_count }}
+      scanner_image_digest: ${{ steps.aggregate.outputs.scanner_image_digest }}
+    steps:
+      - name: Locate the platform results
+        id: locate
+        env:
+          INPUT_IMAGE_REF: ${{ inputs.image_ref }}
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+        run: |
+          set -euo pipefail
+          # Must match the derivation in the scan jobs' contract step.
+          call_key="$(printf '%s\n%s\n%s\n' "$INPUT_IMAGE_REF" "$INPUT_PLATFORMS" "$INPUT_NSPECT_ID" \
+            | sha256sum | cut -c1-12)"
+          results_dir="$RUNNER_TEMP/pulse-container-results"
+          install -d -m 700 "$results_dir"
+          {
+            printf 'call_key=%s\n' "$call_key"
+            printf 'results_dir=%s\n' "$results_dir"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Download the platform results
+        # Missing platform results are reported by the aggregate step.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: pulse-container-result-${{ github.run_id }}-${{ github.run_attempt }}-${{ steps.locate.outputs.call_key }}-*
+          path: ${{ steps.locate.outputs.results_dir }}
+          merge-multiple: true
+
+      - name: Aggregate platform results
+        id: aggregate
+        env:
+          INPUT_PLATFORMS: ${{ inputs.platforms }}
+          RESULTS_DIR: ${{ steps.locate.outputs.results_dir }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          severity = {"success": 0, "policy-failure": 1, "content-check-failure": 2,
+                      "infrastructure-failure": 3}
+          try:
+              platforms = json.loads(os.environ["INPUT_PLATFORMS"])
+          except ValueError:
+              platforms = []
+          if not isinstance(platforms, list) or not platforms \
+                  or not all(isinstance(item, str) and re.fullmatch(r"[a-z0-9]+/[a-z0-9]+(/[a-z0-9]+)?", item)
+                             for item in platforms):
+              raise SystemExit("::error::platforms is not a valid JSON array of platforms.")
+
+          def valid(record, platform):
+              return (isinstance(record, dict)
+                      and record.get("platform") == platform
+                      and record.get("scan_result") in severity
+                      and re.fullmatch(r"(sha256:[0-9a-f]{64})?", str(record.get("digest", "")))
+                      and re.fullmatch(r"[0-9]{0,3}", str(record.get("scanner_exit_code", "")))
+                      and re.fullmatch(r"[a-z]{0,16}", str(record.get("policy_status", "")))
+                      and re.fullmatch(r"[a-z]{0,16}", str(record.get("global_policy_status", "")))
+                      and re.fullmatch(r"[a-z-]{1,40}", str(record.get("diagnostic_category", "")))
+                      and isinstance(record.get("counts"), dict)
+                      and all(isinstance(value, int) for value in record["counts"].values())
+                      and isinstance(record.get("cached"), bool)
+                      and re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", str(record.get("scanner_version", "")))
+                      and re.fullmatch(r"(sha256:[0-9a-f]{64})?", str(record.get("scanner_image_digest", ""))))
+
+          records = []
+          for platform in platforms:
+              path = Path(os.environ["RESULTS_DIR"]) / (platform.replace("/", "-") + ".json")
+              try:
+                  record = json.loads(path.read_text(encoding="utf-8"))
+              except (OSError, ValueError):
+                  record = None
+              if record is None:
+                  record = {"platform": platform, "scan_result": "infrastructure-failure",
+                            "diagnostic_category": "result-missing"}
+              elif not valid(record, platform):
+                  record = {"platform": platform, "scan_result": "infrastructure-failure",
+                            "diagnostic_category": "result-invalid"}
+              records.append(record)
+
+          overall = max((record["scan_result"] for record in records), key=severity.get)
+          scanned = [f"{record['platform']}@{record['digest']}" for record in records
+                     if record["scan_result"] != "infrastructure-failure" and record.get("digest")]
+          scanner_digests = {record.get("scanner_image_digest") for record in records
+                             if record.get("scanner_image_digest")}
+          scanner_digest = scanner_digests.pop() if len(scanner_digests) == 1 else "unavailable"
+
+          rows = ["| Platform | Result | Digest | Counts | Reused | Diagnostic |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+          for record in records:
+              counts = record.get("counts") or {}
+              summary = ", ".join(f"{name} {counts[name]}" for name in
+                                  ("critical", "high", "medium", "low", "requires_action") if name in counts)
+              rows.append(f"| {record['platform']} | {record['scan_result']} | "
+                          f"`{record.get('digest') or 'unavailable'}` | {summary or '-'} | "
+                          f"{'yes' if record.get('cached') else 'no'} | {record.get('diagnostic_category', 'none')} |")
+          Path(os.environ["RUNNER_TEMP"], "pulse-container-verdict.md").write_text(
+              "\n".join(rows) + "\n", encoding="utf-8")
+
+          with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
+              output.write(f"scan_result={overall}\n")
+              output.write("results=" + json.dumps(records, sort_keys=True, separators=(",", ":")) + "\n")
+              output.write("scanned_digests=" + ",".join(scanned) + "\n")
+              output.write(f"platform_count={len(platforms)}\n")
+              output.write(f"scanner_image_digest={scanner_digest}\n")
+              output.write(f"completed_count={sum(record['scan_result'] != 'infrastructure-failure' for record in records)}\n")
+          PY
+
+      - name: Write scan summary
+        if: always()
+        env:
+          SCAN_RESULT: ${{ steps.aggregate.outputs.scan_result || 'unavailable' }}
+          FAILURE_POLICY: ${{ inputs.failure_policy }}
+          IMAGE_REF: ${{ inputs.image_ref }}
+          PLATFORM_COUNT: ${{ steps.aggregate.outputs.platform_count || 'unavailable' }}
+          COMPLETED_COUNT: ${{ steps.aggregate.outputs.completed_count || 'unavailable' }}
+          SCANNER_DIGEST: ${{ steps.aggregate.outputs.scanner_image_digest || 'unavailable' }}
+        run: |
+          {
+            echo "## Container scan (Pulse) — verdict"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Result | $SCAN_RESULT |"
+            echo "| Failure policy | $FAILURE_POLICY |"
+            echo "| Image reference | \`$IMAGE_REF\` |"
+            echo "| Platforms completed | $COMPLETED_COUNT of $PLATFORM_COUNT |"
+            echo "| Scanner image digest | \`$SCANNER_DIGEST\` |"
+            echo
+            if [[ -f "$RUNNER_TEMP/pulse-container-verdict.md" ]]; then
+              cat "$RUNNER_TEMP/pulse-container-verdict.md"
+            fi
+            echo
+            echo "Charon mode applies ProdSec's global VEX and vendor VEX, but not Exception Tracker digest VEX, VEXStream's in-triage VEX, or approved-parent VEX."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce scan result
+        if: always()
+        env:
+          FAILURE_POLICY: ${{ inputs.failure_policy }}
+          SCAN_RESULT: ${{ steps.aggregate.outputs.scan_result || '' }}
+          COMPLETED_COUNT: ${{ steps.aggregate.outputs.completed_count || '0' }}
+          PLATFORM_COUNT: ${{ steps.aggregate.outputs.platform_count || '0' }}
+          CI_EXPECTED_RESULT: ${{ inputs.ci_expected_result }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$SCAN_RESULT" ]]; then
+            echo "::error::The platform results could not be aggregated."
+            exit 1
+          fi
+          if [[ -n "$CI_EXPECTED_RESULT" ]]; then
+            if [[ "$GITHUB_REPOSITORY" != NVIDIA/security-workflows ]]; then
+              echo "::error::ci_expected_result is reserved for NVIDIA/security-workflows self-tests."
+              exit 1
+            fi
+            if [[ "$SCAN_RESULT" == "$CI_EXPECTED_RESULT" && "$COMPLETED_COUNT" == "$PLATFORM_COUNT" ]]; then
+              echo "::notice::Self-test: every platform completed and the image returned the expected ${CI_EXPECTED_RESULT}."
+              exit 0
+            fi
+            echo "::error::Self-test expected ${CI_EXPECTED_RESULT} on every platform; got ${SCAN_RESULT} with ${COMPLETED_COUNT} of ${PLATFORM_COUNT} platform(s) completed."
+            exit 1
+          fi
+          case "$SCAN_RESULT" in
+            success)
+              echo "::notice::Pulse container scan passed on all ${PLATFORM_COUNT} platform(s)."
+              ;;
+            policy-failure)
+              if [[ "$FAILURE_POLICY" == report-vulnerabilities ]]; then
+                echo "::warning::Pulse container scan: the image fails the ProdSec release policy. It does not block under failure_policy=report-vulnerabilities; a release gate must use strict."
+                exit 0
+              fi
+              echo "::error::Pulse container scan: the image fails the ProdSec release policy."
+              exit 1
+              ;;
+            content-check-failure)
+              echo "::error::Pulse container scan: the image fails ProdSec's global content checks. Blocks under every failure_policy."
+              exit 1
+              ;;
+            infrastructure-failure)
+              echo "::error::Pulse container scan did not complete on every platform (${COMPLETED_COUNT} of ${PLATFORM_COUNT} completed). See the platform jobs."
+              exit 1
+              ;;
+            *)
+              echo "::error::Pulse container scan returned an unrecognized result '${SCAN_RESULT}'."
+              exit 1
+              ;;
+          esac

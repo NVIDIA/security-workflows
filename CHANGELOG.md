@@ -14,6 +14,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Malware file and image scans — **access refusals are named.** A 401 or 403 from Charon or a Pulse service fails the scan as `access-denied` rather than as a scan error, and the error names the calling repository's Charon tenant and the routes the scan needs. The error annotation carries the cause the scanner prints below its summary line.
 - CI — contract tests for both workflows (file staging, the file binding, the exit-code and report pairing, multi-platform verdicts, access refusals, and the self-test switch), a check that the three malware engines' scanner pin, Vault, registry, tunnel, and cleanup steps and Charon settings stay identical, and live lanes gated on `ENABLE_PULSE_INTEGRATION`: a CLEAN file and a generated EICAR test file for the file scan, and a public image for the image scan.
 - Third-party notices — `actions/download-artifact`, pinned by SHA.
+- Container scan reusable workflow — [`.github/workflows/container-scan-pulse.yml`](.github/workflows/container-scan-pulse.yml). Scans a container image with the Pulse Container Scanner (`pulse-container-scanner-cli` `v6.5.11`, pinned by digest) for OSS vulnerabilities, licenses and ProdSec's global content checks, and produces an SBOM. One job runs per platform; the `pulse-container` job combines them. ProdSec's release policy is embedded, pinned by SHA-256 and cannot be overridden. `failure_policy` is `strict` (default) or `report-vulnerabilities`; content-check failures and incomplete scans block under both. `image_ref` takes a tag. Only `push` and `workflow_dispatch` are accepted. Outputs: `scan_result`, `results`, `scanned_digests`, `platform_count`, `scanner_image_digest`. Not part of the security suite.
+- CI — container scan contract tests, and live lanes on `main`, gated on `ENABLE_PULSE_INTEGRATION` and `ENABLE_CONTAINER_SCAN_INTEGRATION`: a clean two-platform image and an end-of-life image that must fail the policy.
 
 ### Changed
 
@@ -24,6 +26,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Malware image scan — **the recursive digest route is a prerequisite.** Registry-qualified references need `GET /api/v2/digest/**` on PCSF; a tenant with the single-segment grant is refused, and the scan fails as `access-denied`.
 - Malware image scan — **a private image must grant the service pull access.** The service pulls as its `svcsectool` account; an image that account cannot pull fails the scan. Public images need nothing.
 - Malware file scan — **runner egress to S3 is proven on the CPU pool only.** The upload ran from an nv-gha-runners CPU runner, which runs on AWS; the on-premises GPU pools are not yet exercised.
+- Container scan — **draft: the live lanes are off until this repository's Charon tenant has the `pulse-anchore` grant**, whose nine import and policy-upload routes need a Tier C write exception. Every caller needs the same grant on its own tenant.
+- Container scan — **fewer suppressions than GitLab pipelines.** Charon mode does not apply Exception Tracker digest VEX, VEXStream's in-triage VEX, or approved-parent VEX, so an image can fail here and pass in a GitLab pipeline, nSpect or LaunchAPI. There is no waiver path in this mode yet.
+- Container scan — **Anchore reuses existing analyses.** A digest Anchore already holds is not rebuilt, and the CLI cannot force a rebuild. The Anchore account is shared with NGC Catalog and nSpect scans; ProdSec's decision on SBOM imports from GitHub is pending.
+- Container scan — **the runner pulls every layer.** Size the runner's disk for the image.
+- Container scan — **tags only.** `pulse-cli` `6.5.11` imports an image Anchore has not analysed only by tag, and its `skopeo` refuses a reference that combines a tag and a digest. Promote the digests in `scanned_digests`.
+- Container scan — **the scanner passes the release policy when Anchore could not evaluate it.** The workflow blocks such scans as `evaluation-error`.
 
 ## [0.7.0] - 2026-12-07
 
