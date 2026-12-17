@@ -2378,7 +2378,7 @@ jobs:
   #
   # Runs the gates extracted by step name from malware-file-scan-pulse.yml, including file
   # staging, which a live scan exercises only on its happy path. Also asserts that the scanner pin
-  # and the steps the three malware engines share have not drifted apart.
+  # and the steps the malware engines share have not drifted apart.
   # ============================================================================
   malware-file-scan-contract:
     name: Malware file scan — contract tests
@@ -2459,7 +2459,7 @@ jobs:
           )
           engines = {}
           for name in ("malware-scan-pulse.yml", "malware-file-scan-pulse.yml",
-                       "malware-image-scan-pulse.yml"):
+                       "malware-image-scan-pulse.yml", "malware-oci-artifact-scan-pulse.yml"):
               workflow = yaml.safe_load(pathlib.Path(".github/workflows", name).read_text())
               (job,) = workflow["jobs"].values()
               engines[name] = ({step.get("name"): step for step in job["steps"]}, job["env"])
@@ -3518,6 +3518,573 @@ jobs:
           echo "All image enforcement cases passed."
 
   # ============================================================================
+  # Malware OCI artifact scan (Pulse) — contract tests.
+  #
+  # Runs the gates extracted by step name from malware-oci-artifact-scan-pulse.yml. Covers what a
+  # live scan of two public artifacts cannot: refused references and routes, container images, a
+  # resolved digest other than the pinned one, and reports that do not add up to the verdict.
+  # ============================================================================
+  malware-oci-artifact-scan-contract:
+    name: Malware OCI artifact scan — contract tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: '3.x'
+
+      - name: Extract the gates from malware-oci-artifact-scan-pulse.yml
+        run: |
+          set -euo pipefail
+          pip install --quiet pyyaml
+          python - <<'PY'
+          import os, pathlib, re, shlex, yaml
+          workflow = yaml.safe_load(pathlib.Path(".github/workflows/malware-oci-artifact-scan-pulse.yml").read_text())
+          job = workflow["jobs"]["pulse-malware-oci-artifact"]
+          steps = {step["name"]: step for step in job["steps"]}
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          for filename, step_name in {
+              "contract.sh": "Validate scan contract",
+              "classify.sh": "Classify scan result",
+              "report.sh": "Validate scan report",
+              "enforce.sh": "Enforce scan result",
+          }.items():
+              # A renamed step raises KeyError rather than leaving its gate untested.
+              (temp / filename).write_text(steps[step_name]["run"])
+          if not re.fullmatch(r"\$\{\{ inputs\.timeout_minutes \}\}", str(job["timeout-minutes"])):
+              raise SystemExit("timeout-minutes must be the timeout_minutes input.")
+          (temp / "job-env.sh").write_text("".join(
+              "%s=%s\n" % (name, shlex.quote(str(job["env"][key]))) for name, key in (
+                  ("ALLOWED_REGISTRY", "SCANNER_IMAGE_ALLOWED_REGISTRY"),
+                  ("PINNED_IMAGE", "SCANNER_IMAGE_REF"),
+                  ("DEFAULT_CHARON_PROXY", "CHARON_PROXY_SERVER"),
+                  ("DEFAULT_CHARON_JOIN", "CHARON_JOIN_TOKEN"),
+                  ("DEFAULT_CHARON_APP", "CHARON_APP_NAME"),
+                  ("DEFAULT_CHARON_PORT", "CHARON_LOCAL_PORT"),
+                  ("SCAN_BACKOFF_SEC", "SCAN_BACKOFF_SEC"),
+                  ("SCAN_MAX_POLL_WAIT_SEC", "SCAN_MAX_POLL_WAIT_SEC"),
+                  ("SCAN_TIMEOUT_MARGIN_SEC", "SCAN_TIMEOUT_MARGIN_SEC"),
+              )))
+          PY
+          for f in contract.sh classify.sh report.sh enforce.sh job-env.sh; do
+            test -s "$RUNNER_TEMP/$f"
+          done
+
+      - name: Assert the scan contract accepts and rejects the right inputs
+        env:
+          CONTRACT: ${{ runner.temp }}/contract.sh
+        run: |
+          set -uo pipefail
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/job-env.sh"
+          failures=0
+          IMAGE_PATH="${ALLOWED_REGISTRY}/0000000000000000/pulse/pulse-malware-scanner-cli"
+          DIGEST="$(printf 'a%.0s' $(seq 64))"
+          CHART=ghcr.io/nvidia/nodewright/charts/nodewright
+
+          reset_case() {
+            EVENT=push; REPOSITORY=NVIDIA/security-workflows
+            IMAGE_REF="${IMAGE_PATH}@sha256:${DIGEST}"; CLIENT_VERSION=auto
+            OIDC_URL=https://oidc.example.invalid/token; OIDC_TOKEN=placeholder-not-a-real-token
+            VAULT_URL=https://vault.example.invalid
+            CHARON_PROXY="$DEFAULT_CHARON_PROXY"; CHARON_JOIN="$DEFAULT_CHARON_JOIN"
+            CHARON_APP="$DEFAULT_CHARON_APP"; CHARON_PORT="$DEFAULT_CHARON_PORT"
+            NSPECT_ID=NSPECT-ABCD-1234; FAILURE_POLICY=strict; TIMEOUT_MINUTES=60
+            TARGET="${CHART}:v0.20.0"; PLATFORM=
+          }
+
+          run_contract() {
+            : > "$RUNNER_TEMP/out.txt"
+            : > "$RUNNER_TEMP/env.txt"
+            code=0
+            GITHUB_EVENT_NAME="$EVENT" GITHUB_REPOSITORY="$REPOSITORY" \
+            GITHUB_ENV="$RUNNER_TEMP/env.txt" GITHUB_OUTPUT="$RUNNER_TEMP/out.txt" \
+            ACTIONS_ID_TOKEN_REQUEST_URL="$OIDC_URL" \
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN="$OIDC_TOKEN" \
+            SCANNER_IMAGE_REF="$IMAGE_REF" SCANNER_IMAGE_ALLOWED_REGISTRY="$ALLOWED_REGISTRY" \
+            CHARON_CLIENT_VERSION="$CLIENT_VERSION" \
+            NV_VAULT_URL="$VAULT_URL" NVCR_VAULT_ROLE=role NVCR_VAULT_JWT_PATH=jwt-path \
+            NVCR_VAULT_NAMESPACE=namespace NVCR_VAULT_SECRET_PATH=secret/path \
+            CHARON_PROXY_SERVER="$CHARON_PROXY" \
+            CHARON_JOIN_TOKEN="$CHARON_JOIN" CHARON_APP_NAME="$CHARON_APP" \
+            CHARON_LOCAL_PORT="$CHARON_PORT" \
+            SCAN_BACKOFF_SEC="$SCAN_BACKOFF_SEC" SCAN_MAX_POLL_WAIT_SEC="$SCAN_MAX_POLL_WAIT_SEC" \
+            SCAN_TIMEOUT_MARGIN_SEC="$SCAN_TIMEOUT_MARGIN_SEC" \
+            INPUT_NSPECT_ID="$NSPECT_ID" INPUT_FAILURE_POLICY="$FAILURE_POLICY" \
+            INPUT_TIMEOUT_MINUTES="$TIMEOUT_MINUTES" INPUT_OCI_REFERENCE="$TARGET" \
+            INPUT_PLATFORM="$PLATFORM" \
+              bash "$CONTRACT" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+          }
+
+          contract_value() { sed -n "s/^$1=//p" "$RUNNER_TEMP/out.txt"; }
+
+          # expect_ok <name> [<key> <expected-value>]
+          expect_ok() {
+            local name="$1" key="${2:-}" want="${3:-}"
+            run_contract
+            if [ "$code" -ne 0 ]; then
+              echo "::error::${name}: expected the contract to accept this, exited ${code}"
+              cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1)); return
+            fi
+            if [ -n "$key" ] && [ "$(contract_value "$key")" != "$want" ]; then
+              echo "::error::${name}: ${key} was '$(contract_value "$key")', expected '${want}'"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name}"
+          }
+
+          # expect_rejected <name> <expected error substring>
+          expect_rejected() {
+            local name="$1" needle="$2"
+            run_contract
+            if [ "$code" -eq 0 ]; then
+              echo "::error::${name}: expected the contract to reject this, but it succeeded"
+              failures=$((failures+1)); return
+            fi
+            if ! grep -qF "$needle" "$RUNNER_TEMP/log.txt"; then
+              echo "::error::${name}: error did not mention '${needle}'. Got: $(grep -m1 '::error::' "$RUNNER_TEMP/log.txt")"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name} — $(grep -m1 '::error::' "$RUNNER_TEMP/log.txt" | sed 's/^::error:://' | cut -c1-110)"
+          }
+
+          reset_case; expect_ok "a tag reference is passed on" oci_reference "${CHART}:v0.20.0"
+          reset_case; expect_ok "a tag reference pins no digest" pinned_digest ""
+          reset_case; TARGET="${CHART}@sha256:${DIGEST}"
+          expect_ok "a digest reference pins its digest" pinned_digest "sha256:${DIGEST}"
+          reset_case; TARGET="${CHART}:v0.20.0@sha256:${DIGEST}"
+          expect_ok "a tag and a digest together pin the digest" pinned_digest "sha256:${DIGEST}"
+          reset_case; TARGET="oci://${CHART}:v0.20.0"
+          expect_ok "the oci:// prefix is removed" oci_reference "${CHART}:v0.20.0"
+          reset_case; TARGET=localhost:5000/team/app_x:1.0-rc.1
+          expect_ok "a registry with a port is accepted"
+          reset_case; PLATFORM=linux/arm64/v8
+          expect_ok "a platform with a variant is passed on" platform linux/arm64/v8
+          reset_case; IMAGE_REF="$PINNED_IMAGE"
+          expect_ok "the workflow's pinned scanner image is accepted"
+
+          reset_case; EVENT=pull_request
+          expect_rejected "pull_request is refused" "not a trusted trigger"
+          reset_case; VAULT_URL=
+          expect_rejected "a missing Vault variable is named" "NV_VAULT_URL"
+
+          # The CLI has no implicit latest, and the reference reaches PVS, so nothing outside the
+          # grammar passes.
+          for bad in "$CHART" "oci://${CHART}" localhost:5000/team/app ghcr.io/NVIDIA/nodewright/cli:v1 \
+            "${CHART}:v1 extra" "${CHART}:v1?x=1" "${CHART}#v1" ../chart:v1 ghcr.io/nvidia/../chart:v1 \
+            "${CHART}@sha256:abc" "${CHART}@sha512:${DIGEST}${DIGEST}" "${CHART}:a,b" "${CHART}:-v1" \
+            "OCI://${CHART}:v1" "" "$(printf 'a%.0s' $(seq 510)):v1"; do
+            reset_case; TARGET="$bad"
+            expect_rejected "oci_reference '${bad:0:30}' is refused" "oci_reference must be an OCI reference"
+          done
+          for bad in Linux/amd64 linux linux/amd64/v8/extra "linux/amd64 "; do
+            reset_case; PLATFORM="$bad"
+            expect_rejected "platform '${bad}' is refused" "platform must look like"
+          done
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} contract case(s) failed"
+            exit 1
+          fi
+          echo "All OCI artifact contract cases passed."
+
+      - name: Assert classification binds the verdict to the resolved digest and fails closed
+        env:
+          CLASSIFY: ${{ runner.temp }}/classify.sh
+        run: |
+          set -uo pipefail
+          failures=0
+          cases="$RUNNER_TEMP/oci-classify-cases"
+          rm -rf "$cases"
+          DA="sha256:$(printf 'a%.0s' $(seq 64))"
+          DB="sha256:$(printf 'b%.0s' $(seq 64))"
+
+          python3 - "$cases" "$DA" <<'PY'
+          import json, pathlib, sys
+
+          root, resolved = pathlib.Path(sys.argv[1]), sys.argv[2]
+          chart = "malware_report.json"
+          amd64, arm64 = "malware_report_linux_amd64.json", "malware_report_linux_arm64.json"
+          fetched = "✅\tFetched report for artifact malware scan."
+          scopes = ("Check your credentials and that the token carries the pvs.verify, "
+                    "pms.scan.artifact and pms.read.malware scopes.")
+
+          def cli_log(name, submitted, scan_ids, digest, kind):
+              entries = []
+              if digest:
+                  entries.append({"msg": "OCI reference verified", "artifact_type": kind,
+                                  "resolved_manifest_digest": digest, "platforms": 0})
+              for index in range(1, submitted + 1):
+                  entries.append({"msg": "posting artifact scan", "artifact_type": kind})
+                  if index <= scan_ids:
+                      entries.append({"msg": "artifact scan submitted",
+                                      "scan_id": f"scan-{name}-{index}", "available": False})
+              return "".join(json.dumps({"level": "info", "versionCLI": "4167411", **entry}) + "\n"
+                             for entry in entries)
+
+          cases = {
+              # name: ({report file: status, None for an unreadable one},
+              #        (submissions, scan IDs, resolved digest, artifact type) the CLI logged,
+              #        None for no CLI log; raw scanner output)
+              "chart-clean": ({chart: "CLEAN"}, (1, 1, resolved, "HELM_CHART"), fetched),
+              "two-clean": ({amd64: "CLEAN", arm64: "CLEAN"}, (2, 2, resolved, "BINARY"), fetched),
+              "one-malicious": ({amd64: "CLEAN", arm64: "MALICIOUS"}, (2, 2, resolved, "BINARY"),
+                                "❌\t1/2 scans are MALICIOUS."),
+              "one-suspicious": ({amd64: "SUSPICIOUS", arm64: "CLEAN"}, (2, 2, resolved, "BINARY"),
+                                 "❌\t1/2 scans are SUSPICIOUS."),
+              "one-failed": ({amd64: "CLEAN", arm64: "FAILED"}, (2, 2, resolved, "BINARY"),
+                             "❌\t1/2 scans FAILED."),
+              "missing-clean": ({amd64: "CLEAN"}, (2, 2, resolved, "BINARY"), fetched),
+              "missing-malicious": ({arm64: "MALICIOUS"}, (2, 2, resolved, "BINARY"),
+                                    "❌\t1/2 scans are MALICIOUS."),
+              "no-scan-id": ({chart: "CLEAN"}, (1, 0, resolved, "HELM_CHART"), fetched),
+              "no-resolved-digest": ({chart: "CLEAN"}, (1, 1, "", "HELM_CHART"), fetched),
+              "no-log": ({chart: "CLEAN"}, None, fetched),
+              "unreadable": ({amd64: "CLEAN", arm64: None}, (2, 2, resolved, "BINARY"), fetched),
+              "malicious-unreadable": ({amd64: "MALICIOUS", arm64: None}, (2, 2, resolved, "BINARY"),
+                                       "❌\t1/2 scans are MALICIOUS."),
+              "no-report": ({}, (1, 1, resolved, "HELM_CHART"),
+                            "❌\tFailed to fetch artifact report after retries, see logs for details."),
+              "analyzing": ({chart: "ANALYZING"}, (1, 1, resolved, "HELM_CHART"),
+                            "❌\tArtifact scan has unknown status: ANALYZING"),
+              "odd-type": ({chart: "CLEAN"}, (1, 1, resolved, "application/vnd.example+json"), fetched),
+              "container-image": ({}, (0, 0, "", ""),
+                                  "✅\tVerified connectivity to dependent services.\n"
+                                  "❌\tThe reference is a container image. Use the image-scan command to scan it."),
+              "pvs-denied": ({}, (0, 0, "", ""),
+                             f"❌\tPulse Validation Service rejected the authorization. {scopes}"),
+              "submit-denied": ({}, (1, 0, resolved, "HELM_CHART"),
+                                f"❌\tPulse Malware Service rejected the authorization. {scopes}"),
+              "report-denied": ({}, (1, 1, resolved, "HELM_CHART"),
+                                "❌\tYour authentication is missing the necessary scope(s) or tenant authorization."),
+              "not-found": ({}, (0, 0, "", ""),
+                            "❌\tPulse Validation Service rejected the request: manifest unknown\n"
+                            "\tVerify the OCI reference, its registry and your access to it."),
+              "old-scanner": ({}, None,
+                              "Error: unknown command \"artifact-scan\" for \"pulse-malware-scanner-cli\""),
+          }
+          for name, (reports, log, raw) in cases.items():
+              directory = root / name
+              directory.mkdir(parents=True)
+              for filename, status in reports.items():
+                  path = directory / filename
+                  if status is None:
+                      path.write_text("{not json")
+                      continue
+                  path.write_text(json.dumps({"success": True, "data": {"status": status, "report": []}}))
+              if log is not None:
+                  (directory / "pulse-cli.log").write_text(cli_log(name, *log))
+              (directory / "raw.log").write_text(raw + "\n")
+          PY
+
+          # run_classify <case> <scanner-exit> [pinned-digest] -> sets $code
+          run_classify() {
+            : > "$RUNNER_TEMP/out.txt"
+            code=0
+            SCANNER_EXIT="$2" PINNED_DIGEST="${3:-}" PULSE_MALWARE_OUTPUT_DIR="$cases/$1" \
+              PULSE_MALWARE_RAW_LOG="$cases/$1/raw.log" INPUT_NSPECT_ID=NSPECT-ABCD-1234 \
+              GITHUB_OUTPUT="$RUNNER_TEMP/out.txt" \
+              bash "$CLASSIFY" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+          }
+
+          classify_output() { sed -n "s/^$1=//p" "$RUNNER_TEMP/out.txt"; }
+
+          # expect_class <name> <case> <scanner-exit> <completed>/<verdict>/<category> [pinned-digest]
+          expect_class() {
+            local name="$1" want="$4"
+            run_classify "$2" "$3" "${5:-}"
+            if [ "$code" -ne 0 ]; then
+              echo "::error::${name}: classification itself failed, exited ${code}"
+              cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1)); return
+            fi
+            local got
+            got="$(classify_output completed)/$(classify_output verdict)/$(classify_output diagnostic_category)"
+            if [ "$got" != "$want" ]; then
+              echo "::error::${name}: got ${got}, expected ${want}"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name} (${got})"
+          }
+
+          expect_class "a CLEAN single-manifest artifact is a CLEAN verdict" chart-clean 0 true/CLEAN/none
+          expect_class "every platform CLEAN is a CLEAN verdict" two-clean 0 true/CLEAN/none
+          expect_class "one MALICIOUS platform makes the artifact MALICIOUS" \
+            one-malicious 5 true/MALICIOUS/none
+          expect_class "one SUSPICIOUS platform makes the artifact SUSPICIOUS" \
+            one-suspicious 5 true/SUSPICIOUS/none
+          expect_class "one FAILED platform is a scan failure" one-failed 5 false/FAILED/scan-failed
+          expect_class "a platform without a report leaves a CLEAN artifact unproven" \
+            missing-clean 0 false/CLEAN/report-incomplete
+          expect_class "a MALICIOUS platform stands however many reports arrived" \
+            missing-malicious 5 true/MALICIOUS/none
+          expect_class "a submission without a scan ID leaves the verdict unproven" \
+            no-scan-id 0 false/CLEAN/report-incomplete
+          expect_class "a verdict without the digest PVS resolved does not stand" \
+            no-resolved-digest 0 false/CLEAN/report-incomplete
+          expect_class "no CLI log means the submissions are unknown" \
+            no-log 0 false/CLEAN/report-incomplete
+          expect_class "an unreadable report does not stand" \
+            unreadable 0 false/unrecognized/unexpected-status
+          expect_class "MALICIOUS outranks an unreadable report" \
+            malicious-unreadable 5 true/MALICIOUS/none
+          expect_class "exit 0 without a report does not pass" \
+            no-report 0 false/unavailable/report-unavailable
+          expect_class "exit 5 without a report is a scan error" \
+            no-report 5 false/unavailable/scan-error
+          expect_class "a status the CLI does not know is unexpected" \
+            analyzing 5 false/ANALYZING/unexpected-status
+          expect_class "exit 5 with every platform CLEAN does not stand" \
+            two-clean 5 false/CLEAN/unexpected-status
+          expect_class "exit 1 with a MALICIOUS platform is a scanner error" \
+            one-malicious 1 false/MALICIOUS/scanner-error
+          expect_class "a container image is refused as container-image" \
+            container-image 6 false/unavailable/container-image
+          expect_class "PVS refusing the authorization is access-denied" \
+            pvs-denied 6 false/unavailable/access-denied
+          expect_class "the service refusing the submission is access-denied" \
+            submit-denied 6 false/unavailable/access-denied
+          expect_class "the service refusing the report is access-denied" \
+            report-denied 6 false/unavailable/access-denied
+          expect_class "a reference PVS cannot find is a configuration error" \
+            not-found 6 false/unavailable/configuration-or-authorization-error
+          expect_class "a scanner without artifact-scan is named as unsupported" \
+            old-scanner 1 false/unavailable/scanner-version-unsupported
+          expect_class "a CLEAN verdict for the pinned digest stands" \
+            chart-clean 0 true/CLEAN/none "$DA"
+          expect_class "a CLEAN verdict for another digest is a digest mismatch" \
+            chart-clean 0 false/CLEAN/digest-mismatch "$DB"
+          expect_class "a MALICIOUS verdict stands whatever digest PVS resolved" \
+            one-malicious 5 true/MALICIOUS/none "$DB"
+
+          run_classify not-found 6
+          if grep '^::error::Scanner: ' "$RUNNER_TEMP/log.txt" \
+              | grep -qF "manifest unknown Verify the OCI reference, its registry and your access to it."; then
+            echo "✓ the error annotation carries the hint the CLI indents below its summary line"
+          else
+            echo "::error::the error annotation must carry the CLI's indented hint line"
+            failures=$((failures+1))
+          fi
+          run_classify two-clean 0
+          got="$(classify_output scan_ids)|$(classify_output resolved_digest)|$(classify_output artifact_type)"
+          if [ "$got" != "scan-two-clean-1,scan-two-clean-2|${DA}|BINARY" ]; then
+            echo "::error::every scan ID, the resolved digest and the artifact type must be recorded; got '${got}'"
+            failures=$((failures+1))
+          else
+            echo "✓ every scan ID, the resolved digest and the artifact type are recorded"
+          fi
+          run_classify odd-type 0
+          if [ "$(classify_output artifact_type)" != unavailable ]; then
+            echo "::error::an artifact type outside the expected characters must not be passed on"
+            failures=$((failures+1))
+          else
+            echo "✓ an artifact type outside the expected characters is not passed on"
+          fi
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} classification case(s) failed"
+            exit 1
+          fi
+          echo "All OCI artifact classification cases passed."
+
+      - name: Assert the report validator checks every report and its platform
+        env:
+          REPORT_GATE: ${{ runner.temp }}/report.sh
+        run: |
+          set -uo pipefail
+          failures=0
+          fixtures="$RUNNER_TEMP/oci-report-fixtures"
+          rm -rf "$fixtures"
+
+          python3 - "$fixtures" <<'PY'
+          import json, pathlib, sys
+
+          root = pathlib.Path(sys.argv[1])
+
+          def report(status, items=None, **extra):
+              data = {"status": status, "report": items or [], "metadata": {
+                  "nspect_id": "NSPECT-ABCD-1234", "is_oci": "true"}, **extra}
+              return {"success": True, "data": data}
+
+          goodware = [{"classification": "GOODWARE"}]
+          chart = "malware_report.json"
+          amd64, arm64 = "malware_report_linux_amd64.json", "malware_report_linux_arm64.json"
+          fixtures = {
+              "chart": {chart: report("CLEAN", goodware, cache_info={"is_cached": True})},
+              "two-clean": {amd64: report("CLEAN", goodware, cache_info={"is_cached": True}),
+                            arm64: report("CLEAN", goodware)},
+              "one-malicious": {amd64: report("CLEAN"),
+                                arm64: report("MALICIOUS", [{"classification": "MALICIOUS"}])},
+              "variant": {"malware_report_linux_arm64_v8.json": report("CLEAN")},
+              "mixed": {chart: report("CLEAN"), amd64: report("CLEAN")},
+              "no-status": {chart: {"success": True, "data": {"report": []}}},
+              "none": {},
+          }
+          for name, reports in fixtures.items():
+              directory = root / name
+              directory.mkdir(parents=True)
+              for filename, payload in reports.items():
+                  (directory / filename).write_text(json.dumps(payload))
+          PY
+
+          # run_gate <fixture> <expected-verdict> [platform] [upload-report] -> sets $code
+          run_gate() {
+            : > "$RUNNER_TEMP/out.txt"
+            code=0
+            PULSE_MALWARE_OUTPUT_DIR="$fixtures/$1" EXPECTED_VERDICT="$2" INPUT_PLATFORM="${3:-}" \
+              INPUT_UPLOAD_REPORT="${4:-false}" INPUT_NSPECT_ID=NSPECT-ABCD-1234 \
+              GITHUB_OUTPUT="$RUNNER_TEMP/out.txt" \
+              bash "$REPORT_GATE" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+          }
+
+          gate_output() { sed -n "s/^$1=//p" "$RUNNER_TEMP/out.txt"; }
+
+          # expect_refused <name> <fixture> <verdict> <platform> <expected error substring>
+          expect_refused() {
+            local name="$1" needle="$5"
+            run_gate "$2" "$3" "$4"
+            if [ "$code" -eq 0 ]; then
+              echo "::error::${name}: expected the validator to refuse this, but it passed"
+              failures=$((failures+1)); return
+            fi
+            if ! grep -qF "$needle" "$RUNNER_TEMP/log.txt"; then
+              echo "::error::${name}: error did not mention '${needle}'. Got: $(grep -m1 '::error::' "$RUNNER_TEMP/log.txt")"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name}"
+          }
+
+          run_gate chart CLEAN
+          got="$(gate_output report_count)|$(gate_output scanned_platforms)|$(gate_output cached)|$(gate_output flagged_count)|$(gate_output classification_breakdown)"
+          if [ "$code" -ne 0 ] || [ "$got" != "1||1 of 1 report(s)|0|goodware: 1" ]; then
+            echo "::error::a single-manifest artifact: got '${got}' (exit ${code})"
+            cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1))
+          else
+            echo "✓ a single-manifest artifact validates as one report with no platform"
+          fi
+          run_gate two-clean CLEAN
+          got="$(gate_output report_count)|$(gate_output scanned_platforms)|$(gate_output cached)|$(gate_output classification_breakdown)"
+          if [ "$code" -ne 0 ] || [ "$got" != "2|linux/amd64,linux/arm64|1 of 2 report(s)|goodware: 2" ]; then
+            echo "::error::two CLEAN platforms: got '${got}' (exit ${code})"
+            cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1))
+          else
+            echo "✓ every platform is read from its report's name, with cache state and classifications"
+          fi
+          run_gate one-malicious MALICIOUS
+          if [ "$code" -ne 0 ] || [ "$(gate_output flagged_count)" != 1 ]; then
+            echo "::error::a MALICIOUS platform must validate with its flagged item counted"
+            failures=$((failures+1))
+          else
+            echo "✓ a MALICIOUS platform validates with its flagged item counted"
+          fi
+          run_gate variant CLEAN linux/arm64/v8
+          if [ "$code" -ne 0 ] || [ "$(gate_output scanned_platforms)" != linux/arm64/v8 ]; then
+            echo "::error::a requested platform with a variant must validate against its report"
+            failures=$((failures+1))
+          else
+            echo "✓ a requested platform with a variant validates against its report"
+          fi
+          expect_refused "reports that do not add up to the verdict are refused" \
+            one-malicious CLEAN "" "do not add up to the classified verdict"
+          expect_refused "platforms beyond the requested one are refused" \
+            two-clean CLEAN linux/amd64 "exactly the requested platform"
+          expect_refused "a single-manifest report for a requested platform is refused" \
+            chart CLEAN linux/amd64 "exactly the requested platform"
+          expect_refused "a single-manifest report beside platform reports is refused" \
+            mixed CLEAN "" "single-manifest report alongside platform reports"
+          expect_refused "a report without a status is refused" no-status CLEAN "" "has no status"
+          expect_refused "no report is refused" none CLEAN "" "produced no report"
+
+          run_gate two-clean CLEAN "" true
+          if [ "$(gate_output artifact_ready)" != true ] \
+            || grep -qF NSPECT-ABCD-1234 "$fixtures/two-clean/malware-scan-report.json" \
+            || ! python3 -c 'import json,sys; sys.exit(len(json.load(open(sys.argv[1]))["reports"]) != 2)' \
+              "$fixtures/two-clean/malware-scan-report.json"; then
+            echo "::error::upload_report must write every report, with the nSpect ID redacted"
+            failures=$((failures+1))
+          else
+            echo "✓ the artifact copy carries every report with the nSpect ID redacted"
+          fi
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} report-validation case(s) failed"
+            exit 1
+          fi
+          echo "All OCI artifact report-validation cases passed."
+
+      - name: Assert enforcement names the cause of every refusal
+        env:
+          ENFORCE: ${{ runner.temp }}/enforce.sh
+        run: |
+          set -uo pipefail
+          failures=0
+          DA="sha256:$(printf 'a%.0s' $(seq 64))"
+          DB="sha256:$(printf 'b%.0s' $(seq 64))"
+
+          # run_enforce <policy> <scanner-exit> <completed> <verdict> <report-status> [category]
+          run_enforce() {
+            code=0
+            FAILURE_POLICY="$1" SCANNER_EXIT="$2" SCAN_COMPLETED="$3" VERDICT="$4" \
+              REPORT_STATUS="$5" DIAGNOSTIC_CATEGORY="${6:-none}" FLAGGED_COUNT=1 \
+              PINNED_DIGEST="$DA" RESOLVED_DIGEST="$DB" GITHUB_REPOSITORY=NVIDIA/security-workflows \
+              bash "$ENFORCE" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+          }
+
+          # expect <pass|fail> <name> <run_enforce arguments...>
+          expect() {
+            local want="$1" name="$2"; shift 2
+            run_enforce "$@"
+            if { [ "$want" = pass ] && [ "$code" -ne 0 ]; } || { [ "$want" = fail ] && [ "$code" -eq 0 ]; }; then
+              echo "::error::${name}: expected the job to ${want}, exited ${code}"
+              cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1)); return
+            fi
+            echo "✓ ${name}"
+          }
+
+          # expect_message <name> <expected substring of the last enforcement log>
+          expect_message() {
+            if grep -qF "$2" "$RUNNER_TEMP/log.txt"; then
+              echo "✓ $1"
+            else
+              echo "::error::$1: the error did not mention '$2'"
+              failures=$((failures+1))
+            fi
+          }
+
+          expect pass "strict passes a CLEAN artifact" strict 0 true CLEAN success
+          expect fail "a MALICIOUS verdict blocks under malicious-only" \
+            malicious-only 5 true MALICIOUS success
+          expect pass "malicious-only warns on a SUSPICIOUS verdict" \
+            malicious-only 5 true SUSPICIOUS success
+          expect fail "strict blocks a SUSPICIOUS verdict" strict 5 true SUSPICIOUS success
+          expect fail "a scan without an exit code blocks" strict "" false unavailable skipped unavailable
+          expect fail "an incomplete scan blocks" strict 0 false CLEAN skipped report-incomplete
+          expect_message "an incomplete scan names its diagnostic category" \
+            "Pulse malware OCI artifact scan ended without a verdict (report-incomplete)"
+          expect fail "an access-denied scan blocks" strict 6 false unavailable skipped access-denied
+          expect_message "an access-denied scan names the tenant" \
+            "NVIDIA/security-workflows's Charon tenant"
+          expect_message "an access-denied scan names the routes" \
+            "POST /v1/artifacts/validate on PVS and POST /v1/artifact/scan on the Pulse Malware Service"
+          expect fail "a container image blocks" strict 6 false unavailable skipped container-image
+          expect_message "a container image points to the image scan" "malware-image-scan-pulse.yml"
+          expect fail "a digest mismatch blocks" strict 0 false CLEAN skipped digest-mismatch
+          expect_message "a digest mismatch names both digests" \
+            "PVS resolved the reference to ${DB}, not the pinned ${DA}"
+          expect fail "a CLEAN verdict without valid reports blocks" strict 0 true CLEAN failure
+          expect fail "an unrecognized verdict blocks" strict 0 true ANALYZING success
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} enforcement case(s) failed"
+            exit 1
+          fi
+          echo "All OCI artifact enforcement cases passed."
+
+  # ============================================================================
   # Malware file and image scans (Pulse) — live integration.
   #
   # The file and image lanes are gated on ENABLE_PULSE_INTEGRATION, like the other malware live
@@ -3700,3 +4267,105 @@ jobs:
           fi
           [ "$failures" -eq 0 ] || exit 1
           echo "::notice::Image scan proven: CLEAN for ${SCANNED_DIGESTS} (scan ${SCAN_IDS})."
+
+  # ============================================================================
+  # Malware OCI artifact scan (Pulse) — live integration.
+  #
+  # Gated on ENABLE_PULSE_INTEGRATION like the other malware live jobs. On top of that gate's
+  # prerequisites, this repository's Charon tenant must grant POST /v1/artifacts/validate on PVS
+  # and POST /v1/artifact/scan on the Pulse Malware Service; without them both lanes fail as
+  # access-denied. Both artifacts are public and pinned by digest, so each verdict must cover
+  # exactly that digest.
+  # ============================================================================
+  malware-oci-artifact-scan-pulse-chart:
+    name: Malware OCI artifact scan (Pulse) — Helm chart
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' }}
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/malware-oci-artifact-scan-pulse.yml
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      oci_reference: ghcr.io/nvidia/nodewright/charts/nodewright@sha256:c2fd8ed861bb29fd0d193d541746082ed0aca55ecc42e8fc07eca5afc726d504  # v0.20.0
+
+  malware-oci-artifact-scan-pulse-platform:
+    name: Malware OCI artifact scan (Pulse) — one platform of a binary index
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' }}
+    permissions:
+      id-token: write
+    uses: ./.github/workflows/malware-oci-artifact-scan-pulse.yml
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      oci_reference: ghcr.io/nvidia/nodewright/cli@sha256:e15f5091b4bd7f26f380d092d5159ac76aca95f02b1e2d618115a152941506dd  # v0.5.1-rc.2
+      platform: linux/amd64
+
+  malware-oci-artifact-scan-assert-outcomes:
+    name: Malware OCI artifact scan — assert the verdicts reached the caller
+    needs: [malware-oci-artifact-scan-pulse-chart, malware-oci-artifact-scan-pulse-platform]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require a CLEAN verdict for the Helm chart at its pinned digest
+        env:
+          PINNED: sha256:c2fd8ed861bb29fd0d193d541746082ed0aca55ecc42e8fc07eca5afc726d504
+          VERDICT: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.verdict }}
+          SCANNER_EXIT: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.scanner_exit_code }}
+          RESOLVED: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.resolved_digest }}
+          REPORT_COUNT: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.report_count }}
+          PLATFORMS: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.scanned_platforms }}
+          SCAN_IDS: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.scan_ids }}
+          SCANNER_DIGEST: ${{ needs.malware-oci-artifact-scan-pulse-chart.outputs.scanner_image_digest }}
+        run: |
+          set -euo pipefail
+          failures=0
+          if [ "$VERDICT" != CLEAN ] || [ "$SCANNER_EXIT" != 0 ] || [ "$REPORT_COUNT" != 1 ] \
+            || [ -n "$PLATFORMS" ]; then
+            echo "::error::Expected CLEAN, exit 0 and one single-manifest report; got '${VERDICT}', '${SCANNER_EXIT}', '${REPORT_COUNT}', platforms '${PLATFORMS}'."
+            failures=$((failures + 1))
+          fi
+          if [ "$RESOLVED" != "$PINNED" ]; then
+            echo "::error::The verdict covers '${RESOLVED}', not the pinned ${PINNED}."
+            failures=$((failures + 1))
+          fi
+          if [ -z "$SCAN_IDS" ] || [ "$SCAN_IDS" = unavailable ]; then
+            echo "::error::The Pulse scan ID did not reach the caller."
+            failures=$((failures + 1))
+          fi
+          if ! [[ "$SCANNER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The scan did not record the pinned scanner digest (got '${SCANNER_DIGEST}')."
+            failures=$((failures + 1))
+          fi
+          [ "$failures" -eq 0 ] || exit 1
+          echo "::notice::Helm chart scan proven: CLEAN at ${RESOLVED} (scan ${SCAN_IDS})."
+
+      - name: Require a CLEAN verdict for linux/amd64 of the binary index at its pinned digest
+        env:
+          PINNED: sha256:e15f5091b4bd7f26f380d092d5159ac76aca95f02b1e2d618115a152941506dd
+          VERDICT: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.verdict }}
+          SCANNER_EXIT: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.scanner_exit_code }}
+          RESOLVED: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.resolved_digest }}
+          REPORT_COUNT: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.report_count }}
+          PLATFORMS: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.scanned_platforms }}
+          SCAN_IDS: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.scan_ids }}
+          SCANNER_DIGEST: ${{ needs.malware-oci-artifact-scan-pulse-platform.outputs.scanner_image_digest }}
+        run: |
+          set -euo pipefail
+          failures=0
+          if [ "$VERDICT" != CLEAN ] || [ "$SCANNER_EXIT" != 0 ] || [ "$REPORT_COUNT" != 1 ] \
+            || [ "$PLATFORMS" != linux/amd64 ]; then
+            echo "::error::Expected CLEAN, exit 0 and one report for linux/amd64; got '${VERDICT}', '${SCANNER_EXIT}', '${REPORT_COUNT}', platforms '${PLATFORMS}'."
+            failures=$((failures + 1))
+          fi
+          if [ "$RESOLVED" != "$PINNED" ]; then
+            echo "::error::The verdict covers '${RESOLVED}', not the pinned ${PINNED}."
+            failures=$((failures + 1))
+          fi
+          if [ -z "$SCAN_IDS" ] || [ "$SCAN_IDS" = unavailable ]; then
+            echo "::error::The Pulse scan ID did not reach the caller."
+            failures=$((failures + 1))
+          fi
+          if ! [[ "$SCANNER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The scan did not record the pinned scanner digest (got '${SCANNER_DIGEST}')."
+            failures=$((failures + 1))
+          fi
+          [ "$failures" -eq 0 ] || exit 1
+          echo "::notice::Binary index scan proven: CLEAN for linux/amd64 at ${RESOLVED} (scan ${SCAN_IDS})."
