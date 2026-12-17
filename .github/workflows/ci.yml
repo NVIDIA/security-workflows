@@ -4104,6 +4104,14 @@ jobs:
           out = outputs(os.path.join(work, "out-findings"))
           check("findings: without actions: read the reason says so",
                 out.get("status") == "NOT_COMPUTED" and "actions: read" in out.get("reason", ""), out)
+          work, env = setup("review")
+          env = dict(env, GITHUB_API_URL="http://127.0.0.1:9/gh", GITHUB_OUTPUT=os.path.join(work, "out-findings"))
+          pathlib.Path(env["GITHUB_OUTPUT"]).write_text("")
+          result = run_bash(steps["Prepare license findings"]["run"], env)
+          out = outputs(env["GITHUB_OUTPUT"])
+          check("findings: an unreachable GitHub API is a reason, not a crash",
+                result.returncode == 0 and out.get("status") == "NOT_COMPUTED" and "unreachable" in out.get("reason", ""),
+                (out, result.stderr[-300:]))
 
           failed = results.count(False)
           print(f"{len(results) - failed}/{len(results)} OSRB review contract checks passed")

@@ -598,6 +598,8 @@ jobs:
                         if error.code in (401, 403, 404) else f"GitHub answered HTTP {error.code}")
           except (ValueError, KeyError, zipfile.BadZipFile, json.JSONDecodeError) as error:
               reason = f"the license scan's findings were rejected: {error}"
+          except OSError as error:
+              reason = f"the GitHub API was unreachable ({type(error).__name__})"
           if status != "COMPUTED":
               with open(os.path.join(WORK, "findings.json"), "w", encoding="utf-8") as handle:
                   json.dump({"schema_version": 1, "repository": REPO, "pr": PR, "head_sha": HEAD,
