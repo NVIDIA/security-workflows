@@ -4293,6 +4293,7 @@ jobs:
                          CONTAINER_SCAN_PATH="/workspace", PROJECT_NAME="GHF-License-100-1",
                          INPUT_NSPECT_ID="NSPECT-ABCD-1234", INPUT_REGISTERED_BRANCH="main", INPUT_SBOM_NAME="",
                          INPUT_SNIPPET_REPORT="false", INPUT_ENVIRONMENT="prod", INPUT_TIMEOUT="1800",
+                         INPUT_SHOW_CONSOLE="false", INPUT_DEBUG_LOGGING="false",
                          SOURCE_POINTER=f"ssh://git@github.com/{REPO}.git",
                          ACTIONS_ID_TOKEN_REQUEST_URL="https://oidc.example.invalid/token",
                          ACTIONS_ID_TOKEN_REQUEST_TOKEN="placeholder-not-a-real-token")
@@ -4329,6 +4330,12 @@ jobs:
                 and out.get("snippet") == "copied", (out, log))
           result, out, log, review = scan(SHIM_EXIT="1")
           check("scan: a failing scanner is recorded, not hidden", result.returncode == 0 and out.get("scanner_exit") == "1")
+          check("scan: the console stays hidden by default; no debug logging",
+                "Scanner output (redacted)" not in result.stdout and "--log-level" not in log, result.stdout)
+          result, out, log, review = scan(SHIM_EXIT="1", INPUT_SHOW_CONSOLE="true", INPUT_DEBUG_LOGGING="true")
+          check("scan: show_console prints the redacted log in a group; debug_logging reaches Pulse",
+                result.returncode == 0 and "::group::Scanner output (redacted)" in result.stdout
+                and "::stop-commands::" in result.stdout and "--log-level debug" in log, (result.stdout[-400:], log))
           result, out, log, review = scan(SHIM_SBOM="symlink", SHIM_STATUS="dir")
           check("scan: a symlink or directory planted under an expected name is not taken out",
                 out.get("sbom") == "missing" and out.get("detect_status") == "missing"
@@ -4534,6 +4541,32 @@ jobs:
           check("summary: ERROR renders without a decision and says nothing was allowed",
                 "| Verdict | ERROR |" in text and "| Detect analysis | incomplete |" in text and "Nothing was allowed" in text,
                 text)
+
+          # --- Redacted scanner log (show_console) --------------------------------------------
+          import re
+
+          def redaction(text):
+              return re.search(r"PYTHONNOUSERSITE=1 python3 - <<'PY'\n(.*?)\nPY\n", text, re.S).group(1)
+
+          vuln_steps = {step["name"]: step for step in vuln_job["steps"] if "name" in step}
+          license_redaction = redaction(steps["Pulse license scan"]["run"])
+          check("redaction is identical to the vulnerability scan's",
+                license_redaction == redaction(vuln_steps["Pulse OSS vulnerability scan"]["run"]))
+          work = pathlib.Path(tempfile.mkdtemp())
+          fake_jwt = ".".join(("eyJmYWtlLWhlYWRlciJ9", "eyJmYWtlLWNsYWltcyJ9", "ZmFrZS1zaWduYXR1cmU"))
+          (work / "raw.log").write_text(
+              "Authorization: Bearer placeholder.not.real\n"
+              "GET https://charon.example.nvidia.com/x?sig=PLACEHOLDERSIG&page=1\n"
+              f"id_token={fake_jwt}\n"
+              "registration NSPECT-ABCD-1234 sbom ghf-example-sbom failed: HTTP 403\n")
+          result = subprocess.run([sys.executable, "-c", license_redaction], capture_output=True, text=True, env=dict(
+              os.environ, RAW_LOG=str(work / "raw.log"), OUTPUT_DIR=str(work),
+              SENSITIVE_NSPECT_ID="NSPECT-ABCD-1234", SENSITIVE_SBOM_NAME="ghf-example-sbom"))
+          clean = (work / "scanner-failure.log").read_text() if result.returncode == 0 else ""
+          check("redaction: token, signature, JWT, nSpect ID, SBOM name and host removed; the error kept",
+                result.returncode == 0 and "HTTP 403" in clean and not any(value in clean for value in (
+                    "placeholder.not.real", "PLACEHOLDERSIG", fake_jwt, "NSPECT-ABCD-1234", "ghf-example-sbom",
+                    "nvidia.com")), clean or result.stderr[-500:])
 
           failed = results.count(False)
           print(f"{len(results) - failed}/{len(results)} license scan contract checks passed")

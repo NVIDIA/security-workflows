@@ -16,6 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Registry credentials stay out of the job environment (`exportEnv: false`); only the login step reads them.
   - `source_pointer` input: one repository identity for the Pulse registration check and the nSpect approvals lookup. Defaults to the `ssh://` form the vulnerability scan registers; must name the calling repository.
   - `snippet_report` input (off by default): exports Pulse's snippet matches and treats a match that is not ignored and not covered by an SBOM package as a scanner gap.
+  - `show_console` and `debug_logging` inputs (off by default), as in the vulnerability scan. `show_console` prints the scanner's output after the vulnerability scan's redaction, which removes credentials, signed-URL values, the nSpect ID, the SBOM name and service hosts; a contract test keeps the two redactions identical.
   - The job summary lists the packages that need review (in code spans), the scanner gaps, whether the registered branch's approvals were found, and the temporary Black Duck project name.
   - The CycloneDX SBOM becomes a findings bundle (package, version, license set, package URL, scanner gaps). The bundle is decided with the same nSpect client and decision code as `/osrb-review`, and a contract test keeps the two identical.
   - Verdict `ALLOW`, `REVIEW_REQUIRED` or `ERROR`. `report-only` by default; `ERROR` always fails; scanner gaps never `ALLOW`.
