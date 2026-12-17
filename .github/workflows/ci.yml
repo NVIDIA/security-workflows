@@ -4121,9 +4121,10 @@ jobs:
   # ============================================================================
   # License scan (Pulse) — contract tests.
   #
-  # Runs license-scan-pulse.yml's own step scripts without Pulse, Charon or nSpect: the scan
-  # contract, the SBOM-to-findings bundle, the verdict, and that the nSpect client and decision
-  # stay identical to osrb-review.yml's, so the gate and /osrb-review always decide alike.
+  # Runs license-scan-pulse.yml's own step scripts without Pulse, Charon or nSpect: job hardening,
+  # the scan contract, the scanner command line (docker replaced by a stand-in), Detect's detailed
+  # status, the findings bundle, the verdict and the summary. Also asserts that the nSpect client
+  # and decision stay identical to osrb-review.yml's, so both workflows decide alike.
   # ============================================================================
   license-scan-contract:
     name: License scan — contract tests
@@ -4147,6 +4148,7 @@ jobs:
           import json
           import os
           import pathlib
+          import stat
           import subprocess
           import sys
           import tempfile
@@ -4159,6 +4161,7 @@ jobs:
 
           job, steps = load("license-scan-pulse.yml", "license-scan")
           _, review_steps = load("osrb-review.yml", "osrb")
+          vuln_job, _ = load("vuln-scan-pulse-oss.yml", "pulse-oss")
           JOB_ENV = {key: str(value) for key, value in job["env"].items() if "{{" not in str(value)}
           HEAD = "c" * 40
           REPO = "NVIDIA/example"
@@ -4178,6 +4181,23 @@ jobs:
               check(f"shared step is identical to osrb-review.yml: {name}",
                     steps[name]["run"] == review_steps[name]["run"])
 
+          # --- Job hardening ------------------------------------------------------------------
+          check("job: the scanner image is the vulnerability scan's pin, by digest",
+                job["env"]["SCANNER_IMAGE_REF"] == vuln_job["env"]["SCANNER_IMAGE_REF"]
+                and "@sha256:" in job["env"]["SCANNER_IMAGE_REF"], job["env"]["SCANNER_IMAGE_REF"])
+          check("job: permissions are contents: read and id-token: write only",
+                job["permissions"] == {"contents": "read", "id-token": "write"}, job["permissions"])
+          check("job: a running scan is never cancelled",
+                job["concurrency"]["cancel-in-progress"] is False and "github.ref" in job["concurrency"]["group"])
+          check("job: the timeout leaves headroom above the longest scan", job["timeout-minutes"] * 60 >= 2400 + 600)
+          vault = steps["Import nvcr.io credentials from Vault"]
+          check("job: registry credentials are never exported to the job environment",
+                vault["with"]["exportEnv"] is False and "env.NVCR_IO" not in json.dumps(job))
+          check("job: every action is pinned by commit SHA",
+                all(len(step["uses"].split("@")[1]) == 40 for step in job["steps"] if "uses" in step))
+          check("job: the checkout leaves no token in the scanned tree",
+                steps["Checkout scan source"]["with"]["persist-credentials"] is False)
+
           # --- Scan contract ------------------------------------------------------------------
           def contract(**overrides):
               work = pathlib.Path(tempfile.mkdtemp())
@@ -4190,7 +4210,8 @@ jobs:
                          ACTIONS_ID_TOKEN_REQUEST_URL="https://oidc.example.invalid/token",
                          ACTIONS_ID_TOKEN_REQUEST_TOKEN="placeholder-not-a-real-token",
                          INPUT_NSPECT_ID="NSPECT-ABCD-1234", INPUT_PROGRAM_VERSION="1.0",
-                         INPUT_REGISTERED_BRANCH="main", INPUT_SBOM_NAME="", INPUT_ENVIRONMENT="prod",
+                         INPUT_REGISTERED_BRANCH="main", INPUT_SBOM_NAME="", INPUT_SOURCE_POINTER="",
+                         INPUT_SNIPPET_REPORT="false", INPUT_ENVIRONMENT="prod",
                          INPUT_FAILURE_POLICY="report-only", INPUT_TIMEOUT="1800")
               env.update(overrides)
               result = run("Validate scan contract", env)
@@ -4201,30 +4222,180 @@ jobs:
                 code == 0 and out.get("pr_number") == "12" and env_out.get("PR_NUMBER") == "12"
                 and out.get("bundle_artifact") == f"license-findings-{HEAD[:12]}-100-1"
                 and env_out.get("CHARON_PROXY_SERVER") == JOB_ENV["CHARON_PROXY_PROD"], (out, env_out))
+          check("contract: the source pointer defaults to the form Pulse registers",
+                out.get("source_pointer") == f"ssh://git@github.com/{REPO}.git", out)
+          code, out, _ = contract(INPUT_SOURCE_POINTER=f"https://github.com/{REPO.lower()}.git")
+          check("contract: the calling repository's https pointer is accepted, in any case",
+                code == 0 and out.get("source_pointer") == f"https://github.com/{REPO.lower()}.git", out)
           code, out, _ = contract(GITHUB_REF="refs/heads/main")
           check("contract: the registered branch is accepted with no pull request", code == 0 and out.get("pr_number") == "")
+          code, _, env_out = contract(INPUT_ENVIRONMENT="stage")
+          check("contract: stage selects the fixed Stage proxy",
+                code == 0 and env_out.get("CHARON_PROXY_SERVER") == JOB_ENV["CHARON_PROXY_STAGE"])
           for label, overrides in {
               "a pull_request event": {"GITHUB_EVENT_NAME": "pull_request"},
+              "a pull_request_target event": {"GITHUB_EVENT_NAME": "pull_request_target"},
               "an issue_comment event": {"GITHUB_EVENT_NAME": "issue_comment"},
               "a feature branch": {"GITHUB_REF": "refs/heads/feature"},
               "a tag (until the DSX tag mode is agreed)": {"GITHUB_REF": "refs/tags/v1.0.0"},
+              "a mirror-like ref with a suffix": {"GITHUB_REF": "refs/heads/pull-request/12/x"},
               "an unknown failure policy": {"INPUT_FAILURE_POLICY": "strict"},
+              "an unknown environment": {"INPUT_ENVIRONMENT": "dev"},
               "a pull-request/* registered branch": {"INPUT_REGISTERED_BRANCH": "pull-request/12"},
+              "a malformed nSpect ID": {"INPUT_NSPECT_ID": "nspect-abcd-1234"},
               "an sbom_name starting with '-'": {"INPUT_SBOM_NAME": "-x"},
+              "another repository's source pointer": {"INPUT_SOURCE_POINTER": "ssh://git@github.com/NVIDIA/other.git"},
+              "a source pointer on another host": {"INPUT_SOURCE_POINTER": f"https://example.invalid/{REPO}.git"},
+              "a snippet_report that is not a boolean": {"INPUT_SNIPPET_REPORT": "yes"},
               "an out-of-range timeout": {"INPUT_TIMEOUT": "5"},
               "missing OIDC": {"ACTIONS_ID_TOKEN_REQUEST_URL": ""},
           }.items():
               check(f"contract: refuses {label}", contract(**overrides)[0] != 0)
 
+          # --- Scan step, with a stand-in for docker ------------------------------------------
+          # The stand-in records each docker call and plays back the container's outputs.
+          SHIM = r"""#!/usr/bin/env bash
+          printf '%s\n' "$*" >> "$SHIM_LOG"
+          case "$1" in
+            create) exit 0 ;;
+            start) exit "${SHIM_EXIT:-0}" ;;
+            cp)
+              case "$2" in
+                *sbom.cdx.json) kind="${SHIM_SBOM:-file}" ;;
+                *status.json) kind="${SHIM_STATUS:-file}" ;;
+                *snippet-matches.json) kind="${SHIM_SNIPPET:-file}" ;;
+                *) kind=missing ;;
+              esac
+              case "$kind" in
+                file) printf '{}' > "$3" ;;
+                symlink) ln -s /etc/hostname "$3" ;;
+                dir) mkdir -p "$3" && printf 'x' > "$3/planted" ;;
+                *) exit 1 ;;
+              esac ;;
+          esac
+          """
+
+          def scan(**overrides):
+              work = pathlib.Path(tempfile.mkdtemp())
+              for name in ("env", "out", "log"):
+                  (work / name).write_text("")
+              for name in ("bin", "review", "src", "tmp"):
+                  (work / name).mkdir()
+              (work / "src" / "file.txt").write_text("content")
+              shim = work / "bin" / "docker"
+              shim.write_text(SHIM)
+              shim.chmod(shim.stat().st_mode | stat.S_IXUSR)
+              env = dict(os.environ, **JOB_ENV)
+              env.update(PATH=f"{work / 'bin'}{os.pathsep}{os.environ['PATH']}", SHIM_LOG=str(work / "log"),
+                         GITHUB_REPOSITORY=REPO, GITHUB_RUN_ID="100", GITHUB_RUN_ATTEMPT="1", HEAD_SHA=HEAD,
+                         GITHUB_WORKSPACE=str(work / "src"), RUNNER_TEMP=str(work / "tmp"),
+                         GITHUB_ENV=str(work / "env"), GITHUB_OUTPUT=str(work / "out"), OSRB_REVIEW_DIR=str(work / "review"),
+                         CONTAINER_SCAN_PATH="/workspace", PROJECT_NAME="GHF-License-100-1",
+                         INPUT_NSPECT_ID="NSPECT-ABCD-1234", INPUT_REGISTERED_BRANCH="main", INPUT_SBOM_NAME="",
+                         INPUT_SNIPPET_REPORT="false", INPUT_ENVIRONMENT="prod", INPUT_TIMEOUT="1800",
+                         SOURCE_POINTER=f"ssh://git@github.com/{REPO}.git",
+                         ACTIONS_ID_TOKEN_REQUEST_URL="https://oidc.example.invalid/token",
+                         ACTIONS_ID_TOKEN_REQUEST_TOKEN="placeholder-not-a-real-token")
+              env.update(overrides)
+              result = run("Pulse license scan", env)
+              log = (work / "log").read_text()
+              return result, outputs(work / "out"), log, work / "review"
+
+          result, out, log, review = scan()
+          create = next((line for line in log.splitlines() if line.startswith("create ")), "")
+          check("scan: a finished scan hands over the SBOM and Detect's detailed status",
+                result.returncode == 0 and out == {"scanner_exit": "0", "sbom": "copied", "detect_status": "copied",
+                                                   "snippet": "not-requested"}, (result.stderr, out))
+          check("scan: the container gets no capabilities and cannot gain any",
+                "--cap-drop=ALL" in create and "--security-opt=no-new-privileges" in create
+                and "--privileged" not in create and "docker.sock" not in create, create)
+          check("scan: nothing is written to nSpect and no build tool runs",
+                " --no-override " in create and " --no-build " in create and " --override " not in create
+                and " --build " not in create, create)
+          check("scan: Detect waits for Black Duck to finish, with snippet matching on",
+                "DETECT_WAIT_FOR_RESULTS=true" in create and "--env DETECT_TIMEOUT " in create
+                and "DETECT_BLACKDUCK_SIGNATURE_SCANNER_SNIPPET_MATCHING=SNIPPET_MATCHING" in create
+                and "DETECT_FOLLOW_SYMLINKS=false" in create, create)
+          check("scan: Pulse checks the registration named by the source pointer",
+                f"--repo-url ssh://git@github.com/{REPO}.git --repo-branch main" in create, create)
+          check("scan: registry credentials never reach the scanner", "NVCR" not in create)
+          check("scan: the snippet export is not requested by default", "--snippet-report" not in create)
+          check("scan: only the throwaway copy of the tree is mounted, and the image is the pinned one",
+                create.count("--volume ") == 1 and ":/workspace:rw" in create and JOB_ENV["SCANNER_IMAGE_REF"] in create,
+                create)
+          result, out, log, review = scan(INPUT_SNIPPET_REPORT="true", INPUT_ENVIRONMENT="stage")
+          check("scan: snippet_report adds the export and collects it; stage is passed to Pulse",
+                "--snippet-report snippet-matches.json" in log and "--environment stage" in log
+                and out.get("snippet") == "copied", (out, log))
+          result, out, log, review = scan(SHIM_EXIT="1")
+          check("scan: a failing scanner is recorded, not hidden", result.returncode == 0 and out.get("scanner_exit") == "1")
+          result, out, log, review = scan(SHIM_SBOM="symlink", SHIM_STATUS="dir")
+          check("scan: a symlink or directory planted under an expected name is not taken out",
+                out.get("sbom") == "missing" and out.get("detect_status") == "missing"
+                and not os.path.lexists(review / "sbom.cdx.json") and not os.path.lexists(review / "detect-status.json"),
+                (out, sorted(os.listdir(review))))
+          result, out, log, review = scan(SHIM_SBOM="missing", INPUT_SNIPPET_REPORT="true", SHIM_SNIPPET="missing")
+          check("scan: missing outputs are reported as missing", out.get("sbom") == "missing" and out.get("snippet") == "missing")
+
+          # --- Detailed analysis status ---------------------------------------------------------
+          def analysis(status, *, exit_code="0", state="copied", scan_path="/workspace"):
+              work = pathlib.Path(tempfile.mkdtemp())
+              (work / "out").write_text("")
+              if status is not None:
+                  (work / "detect-status.json").write_text(status if isinstance(status, str) else json.dumps(status))
+              env = dict(os.environ, OSRB_REVIEW_DIR=str(work), GITHUB_OUTPUT=str(work / "out"),
+                         CONTAINER_SCAN_PATH=scan_path, SCANNER_EXIT=exit_code, DETECT_STATUS_STATE=state)
+              result = run("Validate detailed analysis status", env)
+              assert result.returncode == 0, result.stderr
+              return outputs(work / "out")["analysis"]
+
+          def detect_status(root="/workspace", **changes):
+              ok = lambda key: {"key": key, "status": "SUCCESS"}  # noqa: E731
+              status = {"status": [ok("GIT"), ok(f"Signature scan / Snippet scan on {root}")],
+                        "detectors": [{"detectorType": "PIP", "status": "ATTEMPTED"}],
+                        "operations": [ok("Black Duck Signature Scan")],
+                        "overallStatus": [{"key": "SUCCESS"}], "issues": []}
+              status.update(changes)
+              return status
+
+          check("analysis: every engine succeeded and the signature scan ran -> complete",
+                analysis(detect_status()) == "complete")
+          check("analysis: a scan of a sub-path is matched on its own root",
+                analysis(detect_status("/workspace/sub"), scan_path="/workspace/sub") == "complete"
+                and analysis(detect_status("/workspace/other"), scan_path="/workspace/sub") == "incomplete")
+          check("analysis: a Black Duck policy violation is a finding, not an analysis failure",
+                analysis(detect_status(overallStatus=[{"key": "FAILURE_POLICY_VIOLATION"}])) == "complete")
+          for label, status in {
+              "the signature scan did not run": detect_status(status=[{"key": "GIT", "status": "SUCCESS"}]),
+              "the signature scan failed": detect_status(
+                  status=[{"key": "Signature scan / Snippet scan on /workspace", "status": "FAILURE"}]),
+              "a detector failed": detect_status(detectors=[{"detectorType": "PIP", "status": "FAILURE"}]),
+              "an operation failed": detect_status(operations=[{"key": "Black Duck Signature Scan", "status": "FAILURE"}]),
+              "the overall status is a failure": detect_status(overallStatus=[{"key": "FAILURE_TIMEOUT"}]),
+              "Detect raised an exception": detect_status(issues=[{"type": "EXCEPTION"}]),
+              "the status has no operations": detect_status(operations=[]),
+              "the status is not an object": [],
+              "the status is not JSON": "{not json",
+          }.items():
+              check(f"analysis: incomplete when {label}", analysis(status) == "incomplete")
+          check("analysis: incomplete when the scanner failed", analysis(detect_status(), exit_code="1") == "incomplete")
+          check("analysis: incomplete when the detailed status is missing",
+                analysis(None, state="missing") == "incomplete")
+
           # --- Findings bundle ----------------------------------------------------------------
-          def bundle(bom, *, exit_code="0", sbom="copied", pr="12"):
+          def bundle(bom, *, exit_code="0", sbom="copied", pr="12", analysis_state="complete", snippet=None,
+                     snippet_state=None):
               work = pathlib.Path(tempfile.mkdtemp())
               (work / "out").write_text("")
               if bom is not None:
                   (work / "sbom.cdx.json").write_text(bom if isinstance(bom, str) else json.dumps(bom))
+              if snippet is not None:
+                  (work / "snippet-matches.json").write_text(snippet if isinstance(snippet, str) else json.dumps(snippet))
+              state = snippet_state or ("copied" if snippet is not None else "not-requested")
               env = dict(os.environ, OSRB_REVIEW_DIR=str(work), GITHUB_OUTPUT=str(work / "out"),
                          GITHUB_REPOSITORY=REPO, HEAD_SHA=HEAD, SCANNER_EXIT=exit_code, SBOM_STATE=sbom,
-                         PR_FROM_REF=pr, GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/ci.yml@refs/heads/x",
+                         ANALYSIS=analysis_state, SNIPPET_STATE=state, PR_FROM_REF=pr,
+                         GITHUB_WORKFLOW_REF=f"{REPO}/.github/workflows/ci.yml@refs/heads/x", GITHUB_WORKFLOW_SHA="d" * 40,
                          GITHUB_REF="refs/heads/pull-request/12", GITHUB_RUN_ID="100", GITHUB_RUN_ATTEMPT="1")
               result = run("Build the findings bundle", env)
               assert result.returncode == 0, result.stderr
@@ -4248,36 +4419,121 @@ jobs:
                 found["unresolved"] == ["missing_package_identity_or_license", "unresolved_license_entry"], found)
           check("bundle: package URL, pull request and provenance recorded",
                 any(p.get("purl") == "pkg:pypi/requests@2.32.3" for p in found["packages"]) and found["pr"] == 12
-                and found["provenance"]["run_id"] == 100 and found["head_sha"] == HEAD, found)
+                and found["provenance"]["run_id"] == 100 and found["provenance"]["workflow_sha"] == "d" * 40
+                and found["head_sha"] == HEAD, found)
+          check("bundle: the coverage of the scan is recorded",
+                found["coverage"] == {"build": False, "snippet_matching": True, "snippet_export": None}, found)
           check("bundle: registered-branch runs carry no pull request", bundle(sbom, pr="")["pr"] is None)
           check("bundle: a failed scan yields no findings", bundle(sbom, exit_code="1")["status"] == "NOT_COMPUTED")
           check("bundle: a missing SBOM yields no findings", bundle(None, sbom="missing")["status"] == "NOT_COMPUTED")
           check("bundle: a non-CycloneDX file yields no findings",
                 bundle({"spdxVersion": "SPDX-2.3"})["status"] == "NOT_COMPUTED")
           check("bundle: malformed JSON yields no findings", bundle("{not json")["status"] == "NOT_COMPUTED")
+          check("bundle: an SBOM that is not an object yields no findings", bundle([sbom])["status"] == "NOT_COMPUTED")
+          partial = bundle(sbom, analysis_state="incomplete")
+          check("bundle: an unconfirmed analysis yields no findings and carries no packages",
+                partial["status"] == "NOT_COMPUTED" and partial["packages"] == [] and partial["unresolved"] == [], partial)
+          check("bundle: a missing analysis result yields no findings",
+                bundle(sbom, analysis_state="")["status"] == "NOT_COMPUTED")
+
+          def match(component, ignored=False, **changes):
+              row = {"match_type": "SNIPPET", "file": "src/a.c", "component": component, "ignored": ignored,
+                     "source_start_line": 1, "source_end_line": 20}
+              row.update(changes)
+              return row
+
+          covered = bundle(sbom, snippet=[match("Requests"), match("elsewhere", ignored=True)])
+          check("bundle: snippet matches covered by the SBOM, or ignored, add no gap",
+                covered["status"] == "COMPUTED" and "snippet_match_missing_from_sbom" not in covered["unresolved"]
+                and covered["coverage"]["snippet_export"] == {"matches": 2, "not_ignored": 1, "missing_from_sbom": 0},
+                covered)
+          uncovered = bundle(sbom, snippet=[match("PostgreSQL Database Server")])
+          check("bundle: a snippet match the SBOM does not list is a scanner gap",
+                uncovered["status"] == "COMPUTED" and "snippet_match_missing_from_sbom" in uncovered["unresolved"]
+                and uncovered["coverage"]["snippet_export"]["missing_from_sbom"] == 1, uncovered)
+          check("bundle: a match whose ignored state is unknown counts as open",
+                "snippet_match_missing_from_sbom" in bundle(sbom, snippet=[match("x", ignored=None)])["unresolved"])
+          check("bundle: an empty snippet export adds no gap",
+                bundle(sbom, snippet=[])["coverage"]["snippet_export"] == {"matches": 0, "not_ignored": 0, "missing_from_sbom": 0})
+          for label, export in {
+              "is not a list": {"matches": []},
+              "has a match of another type": [match("x", match_type="FILE_EXACT")],
+              "has a match with no component": [match("")],
+              "has a match with an invalid line range": [match("x", source_start_line=9, source_end_line=2)],
+              "has a match with a non-boolean ignored": [match("x", ignored="no")],
+              "is not JSON": "{not json",
+          }.items():
+              check(f"bundle: no findings when the snippet export {label}",
+                    bundle(sbom, snippet=export)["status"] == "NOT_COMPUTED")
+          check("bundle: no findings when the snippet export was requested but is missing",
+                bundle(sbom, snippet_state="missing")["status"] == "NOT_COMPUTED")
 
           # --- Verdict ------------------------------------------------------------------------
-          def verdict(findings, decision_status, decision=None):
+          def verdict(findings, decision_status, decision=None, analysis_state="complete"):
               work = pathlib.Path(tempfile.mkdtemp())
               (work / "out").write_text("")
               if decision is not None:
                   (work / "osrb-review-decision.json").write_text(json.dumps(decision))
               env = dict(os.environ, OSRB_REVIEW_DIR=str(work), GITHUB_OUTPUT=str(work / "out"),
-                         FINDINGS=findings, DECISION=decision_status)
+                         ANALYSIS=analysis_state, FINDINGS=findings, DECISION=decision_status)
               result = run("Derive the verdict", env)
               assert result.returncode == 0, result.stderr
               return outputs(work / "out")["verdict"]
 
-          check("verdict: nothing to review and no gaps -> ALLOW",
-                verdict("COMPUTED", "DECIDED", {"needs_review": 0, "scanner_gaps": []}) == "ALLOW")
+          clean = {"needs_review": 0, "scanner_gaps": []}
+          check("verdict: nothing to review and no gaps -> ALLOW", verdict("COMPUTED", "DECIDED", clean) == "ALLOW")
           check("verdict: packages need review -> REVIEW_REQUIRED",
                 verdict("COMPUTED", "DECIDED", {"needs_review": 2, "scanner_gaps": []}) == "REVIEW_REQUIRED")
           check("verdict: scanner gaps never ALLOW",
                 verdict("COMPUTED", "DECIDED", {"needs_review": 0, "scanner_gaps": ["unresolved_license_entry"]})
                 == "REVIEW_REQUIRED")
           check("verdict: no findings -> ERROR", verdict("NOT_COMPUTED", "") == "ERROR")
-          check("verdict: nSpect refused -> ERROR",
-                verdict("COMPUTED", "ACCESS_DENIED", {"needs_review": 0, "scanner_gaps": []}) == "ERROR")
+          check("verdict: nSpect refused -> ERROR", verdict("COMPUTED", "ACCESS_DENIED", clean) == "ERROR")
+          check("verdict: an unconfirmed analysis -> ERROR, even with a clean decision",
+                verdict("COMPUTED", "DECIDED", clean, analysis_state="incomplete") == "ERROR"
+                and verdict("COMPUTED", "DECIDED", clean, analysis_state="") == "ERROR")
+          check("verdict: a decision without counts -> ERROR",
+                verdict("COMPUTED", "DECIDED", {"needs_review": None, "scanner_gaps": []}) == "ERROR")
+          check("verdict: a decided status with no decision file -> ERROR", verdict("COMPUTED", "DECIDED") == "ERROR")
+
+          # --- Summary ------------------------------------------------------------------------
+          def summary(verdict_value, decision=None, findings=None, **overrides):
+              work = pathlib.Path(tempfile.mkdtemp())
+              (work / "summary").write_text("")
+              if decision is not None:
+                  (work / "osrb-review-decision.json").write_text(json.dumps(decision))
+              if findings is not None:
+                  (work / "findings.json").write_text(json.dumps(findings))
+              env = dict(os.environ, OSRB_REVIEW_DIR=str(work), GITHUB_STEP_SUMMARY=str(work / "summary"),
+                         VERDICT=verdict_value, FINDINGS="COMPUTED", ANALYSIS="complete", SCANNER_EXIT="0",
+                         PROJECT_NAME="GHF-License-100-1", INPUT_FAILURE_POLICY="report-only",
+                         INPUT_REGISTERED_BRANCH="main", HEAD_SHA=HEAD)
+              env.update(overrides)
+              result = run("Write scan summary", env)
+              assert result.returncode == 0, result.stderr
+              return (work / "summary").read_text()
+
+          hostile = "evil`| @maintainers [x](https://example.invalid)"
+          text = summary("REVIEW_REQUIRED", {
+              "status": "DECIDED", "packages": 3, "low_risk": 1, "already_approved": 1, "needs_review": 1,
+              "scanner_gaps": [], "http": [{"call": "repos/osrb page 1", "status": 404, "attempt": 1}],
+              "needs": [{"name": hostile, "version": "1.0", "licenses": ["GPL-3.0-only"]}]})
+          row = next((line for line in text.splitlines() if line.startswith("- ")), "")
+          check("summary: a package that needs review is listed inside code spans",
+                row.startswith("- `evil'\\| @maintainers [x](https://example.invalid)` `1.0`: `GPL-3.0-only`"), row)
+          check("summary: a missing registered-branch inventory is called out",
+                "no inventory found" in text and "| Need OSRB review | 1 |" in text, text)
+          check("summary: REVIEW_REQUIRED names the next step", "comments `/osrb-review`" in text)
+          text = summary("ALLOW", {"status": "DECIDED", "packages": 2, "low_risk": 2, "already_approved": 0,
+                                   "needs_review": 0, "scanner_gaps": [], "http": [], "needs": []},
+                         {"coverage": {"snippet_export": {"matches": 4, "not_ignored": 1, "missing_from_sbom": 0}}})
+          check("summary: ALLOW shows the counts, the coverage limit and the temporary project",
+                "| Verdict | ALLOW |" in text and "Build tools are not run" in text and "`GHF-License-100-1`" in text
+                and "4 match(es), 1 not ignored, 0 missing from the SBOM" in text and "/osrb-review" not in text, text)
+          text = summary("ERROR", FINDINGS="NOT_COMPUTED", ANALYSIS="incomplete", SCANNER_EXIT="1")
+          check("summary: ERROR renders without a decision and says nothing was allowed",
+                "| Verdict | ERROR |" in text and "| Detect analysis | incomplete |" in text and "Nothing was allowed" in text,
+                text)
 
           failed = results.count(False)
           print(f"{len(results) - failed}/{len(results)} license scan contract checks passed")

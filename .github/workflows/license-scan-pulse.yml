@@ -3,22 +3,17 @@
 #
 # Security Workflows — License scan (Pulse) reusable workflow.
 #
-# Scans the caller's tree with Pulse (Black Duck detectors plus signature and snippet matching)
-# without writing inventory: the temporary Black Duck project is removed after the SBOM export.
-# The SBOM becomes the findings bundle (package, version, license set, package URL, scanner gaps),
-# and each finding is decided against nSpect exactly as /osrb-review decides it: low risk (license
-# classification), already approved (the registered branch's approvals) or needing OSRB review.
+# Scans the caller's tree with Pulse (Black Duck) without writing inventory, turns the SBOM into a
+# findings bundle, and decides each package against nSpect with the same code as /osrb-review:
+# low risk, already approved, or needing OSRB review. The bundle is uploaded for osrb-review.yml.
 #
-# The bundle is uploaded for osrb-review.yml, which takes its findings from this job rather than
-# scanning in its own comment-triggered job.
+# Runs only on push to copy-pr-bot mirrors (refs/heads/pull-request/<N>) and the registered branch,
+# so the job's OIDC token never carries the default branch while it scans contributor content.
 #
-# Runs on push to copy-pr-bot mirrors (refs/heads/pull-request/<N>) and to the registered branch.
-# Never on pull_request, pull_request_target or issue_comment: this job scans contributor content,
-# so its OIDC token must carry the mirror ref, not the default branch.
+# Fail-closed: a verdict requires Detect's confirmation that every engine, including the signature
+# scan, completed. Report-only by default; ERROR always fails.
 #
-# Status: first cut, not yet run live. Report-only by default; ERROR always fails. A persistent
-# no-override scan on mirrors departs from the suite's RAPID-only-on-mirrors rule; that needs
-# Pulse (Black Duck capacity) and ProdSec agreement before release.
+# Status: not yet run live and not wired into security-suite.yml. See docs/license-scan/README.md.
 
 name: License scan (Pulse)
 
@@ -48,11 +43,28 @@ on:
         type: string
         required: false
         default: ''
+      source_pointer:
+        description: >-
+          Repository URL as registered in nSpect. Pulse checks the registration with it and the
+          approvals lookup uses the same value. Empty (default) means
+          ssh://git@github.com/<owner>/<repo>.git, the form the vulnerability scan registers;
+          https://github.com/<owner>/<repo>.git is also accepted. Must name the calling repository.
+        type: string
+        required: false
+        default: ''
       scan_path:
         description: Path to scan, relative to the repository root.
         type: string
         required: false
         default: .
+      snippet_report:
+        description: >-
+          Also export Pulse's snippet matches and require every match that is not ignored to be
+          covered by a package in the SBOM; an uncovered match is a scanner gap. Off by default
+          until the pinned scanner release exports snippets reliably.
+        type: boolean
+        required: false
+        default: false
       environment:
         description: Charon and nSpect environment, prod (default) or stage.
         type: string
@@ -87,7 +99,12 @@ jobs:
   license-scan:
     name: License scan (Pulse)
     runs-on: ${{ inputs.runs-on }}
-    timeout-minutes: 45
+    timeout-minutes: 60  # headroom above the 2400s maximum scanner timeout
+    # One scan per ref. A running scan is never cancelled: a cancelled scan cannot remove its
+    # temporary Black Duck project.
+    concurrency:
+      group: license-scan-${{ github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: read
       id-token: write  # Vault (nvcr.io pull) and Charon (Pulse, nSpect)
@@ -117,6 +134,8 @@ jobs:
           INPUT_PROGRAM_VERSION: ${{ inputs.program_version }}
           INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
           INPUT_SBOM_NAME: ${{ inputs.sbom_name }}
+          INPUT_SOURCE_POINTER: ${{ inputs.source_pointer }}
+          INPUT_SNIPPET_REPORT: ${{ inputs.snippet_report }}
           INPUT_ENVIRONMENT: ${{ inputs.environment }}
           INPUT_FAILURE_POLICY: ${{ inputs.failure_policy }}
           INPUT_TIMEOUT: ${{ inputs.timeout_seconds }}
@@ -160,6 +179,19 @@ jobs:
             echo "::error::sbom_name must be letters, digits, and . _ - only, starting with a letter or digit."
             exit 1
           fi
+          # One repository identity for the Pulse registration check and the nSpect approvals lookup.
+          repo_lc=$(tr '[:upper:]' '[:lower:]' <<<"$GITHUB_REPOSITORY")
+          source_pointer="${INPUT_SOURCE_POINTER:-ssh://git@github.com/${GITHUB_REPOSITORY}.git}"
+          pointer_lc=$(tr '[:upper:]' '[:lower:]' <<<"$source_pointer")
+          if [[ "$pointer_lc" != "ssh://git@github.com/${repo_lc}.git" \
+            && "$pointer_lc" != "https://github.com/${repo_lc}.git" ]]; then
+            echo "::error::source_pointer must be the calling repository's ssh:// or https:// GitHub URL ending in .git."
+            exit 1
+          fi
+          case "$INPUT_SNIPPET_REPORT" in
+            true|false) ;;
+            *) echo "::error::snippet_report must be true or false."; exit 1 ;;
+          esac
           if [[ ! "$INPUT_TIMEOUT" =~ ^[1-9][0-9]{1,4}$ ]] || (( INPUT_TIMEOUT < 60 || INPUT_TIMEOUT > 2400 )); then
             echo "::error::timeout_seconds must be between 60 and 2400."
             exit 1
@@ -182,7 +214,7 @@ jobs:
           } >> "$GITHUB_ENV"
           {
             printf 'pr_number=%s\n' "$pr_number"
-            printf 'source_pointer=https://github.com/%s.git\n' "$GITHUB_REPOSITORY"
+            printf 'source_pointer=%s\n' "$source_pointer"
             printf 'project=GHF-License-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
             printf 'bundle_artifact=license-findings-%s-%s-%s\n' "${HEAD_SHA:0:12}" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
           } >> "$GITHUB_OUTPUT"
@@ -214,7 +246,9 @@ jobs:
               out.write("container_path=/workspace" + ("" if relative == "." else "/" + relative) + "\n")
           PY
 
+      # exportEnv: false: only the login step reads the registry credentials.
       - name: Import nvcr.io credentials from Vault
+        id: nvcr
         uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b  # v3.4.0
         with:
           url: ${{ vars.NV_VAULT_URL }}
@@ -223,6 +257,7 @@ jobs:
           path: ${{ vars.NVCR_VAULT_JWT_PATH }}
           jwtGithubAudience: https://token.actions.githubusercontent.com
           namespace: ${{ vars.NVCR_VAULT_NAMESPACE }}
+          exportEnv: false
           secrets: |
             ${{ vars.NVCR_VAULT_SECRET_PATH }} username | NVCR_IO_USERNAME ;
             ${{ vars.NVCR_VAULT_SECRET_PATH }} password | NVCR_IO_PASSWORD
@@ -231,8 +266,8 @@ jobs:
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0  # v4.4.0
         with:
           registry: nvcr.io
-          username: ${{ env.NVCR_IO_USERNAME }}
-          password: ${{ env.NVCR_IO_PASSWORD }}
+          username: ${{ steps.nvcr.outputs.NVCR_IO_USERNAME }}
+          password: ${{ steps.nvcr.outputs.NVCR_IO_PASSWORD }}
           logout: false
 
       - name: Pull Pulse OSS scanner image
@@ -310,8 +345,10 @@ jobs:
           INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
           INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
           INPUT_SBOM_NAME: ${{ inputs.sbom_name }}
+          INPUT_SNIPPET_REPORT: ${{ inputs.snippet_report }}
           INPUT_ENVIRONMENT: ${{ inputs.environment }}
           INPUT_TIMEOUT: ${{ inputs.timeout_seconds }}
+          SOURCE_POINTER: ${{ steps.contract.outputs.source_pointer }}
         run: |
           set -euo pipefail
           umask 077
@@ -329,27 +366,30 @@ jobs:
 
           export PULSE_CHARON_URL="http://127.0.0.1:${CHARON_LOCAL_PORT}"
           export PULSE_NSPECT_ID="$INPUT_NSPECT_ID"
-          export PULSE_REPO_URL="ssh://git@github.com/${GITHUB_REPOSITORY}.git"
+          export PULSE_REPO_URL="$SOURCE_POINTER"
           export PULSE_REPO_BRANCH="$INPUT_REGISTERED_BRANCH"
+          # As in the vulnerability scan's full mode: export the SBOM only after matching finishes.
+          export DETECT_TIMEOUT="$INPUT_TIMEOUT"
           command=(pulse --no-echo --no-color --timeout "$INPUT_TIMEOUT" --charon-url "$PULSE_CHARON_URL"
                    --nspect-id "$PULSE_NSPECT_ID" --repo-url "$PULSE_REPO_URL" --repo-branch "$PULSE_REPO_BRANCH")
           if [[ -n "$INPUT_SBOM_NAME" ]]; then
             command+=(--sbom-name "$INPUT_SBOM_NAME")
           fi
-          # --no-override: nothing is written to nSpect, and Pulse removes the temporary Black Duck
-          # project after the SBOM export. --no-build: no build tool runs on the scanned tree.
-          # Findings never set the exit code (--no-fail); the decision step classifies them.
+          # --no-override: no nSpect write; Pulse removes the temporary project after the export.
+          # --no-build: no build tool runs on the scanned tree. --no-fail: the decision step decides.
           command+=(scan --no-override --project "$PROJECT_NAME" --project-version "$HEAD_SHA"
                     --no-fail --no-exclude-npm-dev-deps --sbom --no-build
                     --vulnerability-report vulnerability-report.json)
           if [[ "$INPUT_ENVIRONMENT" == stage ]]; then
             command+=(--environment stage)
           fi
+          if [[ "$INPUT_SNIPPET_REPORT" == true ]]; then
+            command+=(--snippet-report snippet-matches.json)
+          fi
           command+=("$CONTAINER_SCAN_PATH")
 
-          # --network host is required: the scanner reaches Charon over the loopback tunnel. The
-          # tree is contributor-controlled, so the container gets no capabilities and can only
-          # write to the throwaway copy above.
+          # --network host: the scanner reaches Charon over the loopback tunnel. The tree is
+          # untrusted, so the container gets no capabilities and one writable mount, the copy above.
           docker create \
             --name "$container_name" \
             --network host \
@@ -364,6 +404,8 @@ jobs:
             --env PULSE_REPO_URL \
             --env PULSE_REPO_BRANCH \
             --env PULSE_CHARON_URL \
+            --env DETECT_TIMEOUT \
+            --env DETECT_WAIT_FOR_RESULTS=true \
             --env DETECT_BLACKDUCK_SIGNATURE_SCANNER_SNIPPET_MATCHING=SNIPPET_MATCHING \
             --env DETECT_FOLLOW_SYMLINKS=false \
             --volume "$scan_root:/workspace:rw" \
@@ -374,22 +416,92 @@ jobs:
           docker start --attach "$container_name" > "$raw_log" 2>&1
           scanner_status=$?
           set -e
-          if docker cp "$container_name:/tmp/sbom.cdx.json" "$OSRB_REVIEW_DIR/sbom.cdx.json" >/dev/null 2>&1; then
-            sbom=copied
-          else
-            sbom=missing
+          # Accept only regular files from the container; drop symlinks and directories.
+          collect() {
+            local source="$1" target="$2"
+            rm -rf -- "$target"
+            if docker cp "$container_name:$source" "$target" >/dev/null 2>&1 \
+              && [[ -f "$target" && ! -L "$target" ]]; then
+              echo copied
+            else
+              rm -rf -- "$target"
+              echo missing
+            fi
+          }
+          sbom=$(collect /tmp/sbom.cdx.json "$OSRB_REVIEW_DIR/sbom.cdx.json")
+          detect_status=$(collect "$CONTAINER_SCAN_PATH/bd_nspect/status.json" "$OSRB_REVIEW_DIR/detect-status.json")
+          snippet=not-requested
+          if [[ "$INPUT_SNIPPET_REPORT" == true ]]; then
+            snippet=$(collect /tmp/snippet-matches.json "$OSRB_REVIEW_DIR/snippet-matches.json")
           fi
-          printf 'scanner_exit=%s\nsbom=%s\n' "$scanner_status" "$sbom" >> "$GITHUB_OUTPUT"
-          echo "Pulse exited ${scanner_status}; SBOM ${sbom}."
+          {
+            printf 'scanner_exit=%s\n' "$scanner_status"
+            printf 'sbom=%s\ndetect_status=%s\nsnippet=%s\n' "$sbom" "$detect_status" "$snippet"
+          } >> "$GITHUB_OUTPUT"
+          echo "Pulse exited ${scanner_status}; SBOM ${sbom}; Detect status ${detect_status}; snippet export ${snippet}."
 
-      # The findings bundle (schema v1) shared with osrb-review.yml. A component without a usable
-      # name, version or license is a scanner gap, never a finding: gaps keep the verdict from ALLOW.
+      # Exit 0 with an SBOM does not prove a complete scan. Require Detect's detailed status: every
+      # engine succeeded and the signature (snippet) scan ran. The vulnerability scan's rules, plus
+      # the signature requirement.
+      - name: Validate detailed analysis status
+        id: analysis
+        if: steps.scan.outcome == 'success'
+        env:
+          CONTAINER_SCAN_PATH: ${{ steps.source.outputs.container_path }}
+          SCANNER_EXIT: ${{ steps.scan.outputs.scanner_exit }}
+          DETECT_STATUS_STATE: ${{ steps.scan.outputs.detect_status }}
+        run: |
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import json
+          import os
+
+          result = "incomplete"
+          try:
+              if os.environ["SCANNER_EXIT"] != "0" or os.environ["DETECT_STATUS_STATE"] != "copied":
+                  raise ValueError("the scan did not finish or left no detailed status")
+              path = os.path.join(os.environ["OSRB_REVIEW_DIR"], "detect-status.json")
+              if os.path.getsize(path) > 8 * 1024 * 1024:
+                  raise ValueError("the detailed status is larger than 8 MiB")
+              with open(path, encoding="utf-8") as handle:
+                  status = json.load(handle)
+              fields = ("status", "detectors", "operations", "overallStatus", "issues")
+              if (not isinstance(status, dict)
+                      or any(not isinstance(status.get(key), list) for key in fields)
+                      or not all(status[key] for key in ("status", "operations", "overallStatus"))):
+                  raise ValueError("the detailed status is incomplete")
+              if (any(not isinstance(item, dict) or item.get("status") != "SUCCESS"
+                      for item in status["status"] + status["operations"])
+                      or any(not isinstance(item, dict) or item.get("status") not in ("SUCCESS", "ATTEMPTED")
+                             for item in status["detectors"])
+                      or any(not isinstance(item, dict) or item.get("key") not in ("SUCCESS", "FAILURE_POLICY_VIOLATION")
+                             for item in status["overallStatus"])
+                      or any(not isinstance(item, dict) or item.get("type") == "EXCEPTION"
+                             for item in status["issues"])):
+                  raise ValueError("an engine did not succeed")
+              root = os.environ["CONTAINER_SCAN_PATH"].rstrip("/") or "/"
+              signature = {"SIGNATURE_SCAN", f"Signature scan on {root}", f"Signature scan / Snippet scan on {root}"}
+              if not any(item.get("key") in signature for item in status["status"]):
+                  raise ValueError("the signature scan did not run")
+              result = "complete"
+          except (OSError, ValueError, TypeError, KeyError) as error:
+              print(f"::warning::Detect did not confirm a complete analysis: {error}.")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"analysis={result}\n")
+          print(f"Detect analysis {result}.")
+          PY
+
+      # Findings bundle (schema v1), shared with osrb-review.yml. A component without a usable name,
+      # version or license is a scanner gap, never a finding. No bundle is computed from an
+      # unconfirmed analysis.
       - name: Build the findings bundle
         id: findings
         if: steps.scan.outcome == 'success'
         env:
           SCANNER_EXIT: ${{ steps.scan.outputs.scanner_exit }}
           SBOM_STATE: ${{ steps.scan.outputs.sbom }}
+          SNIPPET_STATE: ${{ steps.scan.outputs.snippet }}
+          ANALYSIS: ${{ steps.analysis.outputs.analysis }}
           PR_FROM_REF: ${{ steps.contract.outputs.pr_number }}
         run: |
           set -euo pipefail
@@ -407,10 +519,43 @@ jobs:
           def usable(value):
               return isinstance(value, str) and TEXT.fullmatch(value) is not None and value.strip() != ""
 
-          status, packages, gaps = "NOT_COMPUTED", {}, set()
+          def snippet_coverage(names):
+              """Count snippet matches the SBOM does not cover. A malformed export raises ValueError."""
+              path = os.path.join(WORK, "snippet-matches.json")
+              if os.path.getsize(path) > 32 * 1024 * 1024:
+                  raise ValueError("the snippet export is larger than 32 MiB")
+              with open(path, encoding="utf-8") as handle:
+                  matches = json.load(handle)
+              if not isinstance(matches, list) or len(matches) > 100000:
+                  raise ValueError("the snippet export is not a list of matches")
+              known = {name.lower() for name in names}
+              open_matches = uncovered = 0
+              for match in matches:
+                  if (not isinstance(match, dict) or match.get("match_type") != "SNIPPET"
+                          or not isinstance(match.get("file"), str) or not match["file"]
+                          or not isinstance(match.get("component"), str) or not match["component"].strip()
+                          or "ignored" not in match
+                          or (match["ignored"] is not None and type(match["ignored"]) is not bool)
+                          or "source_start_line" not in match or "source_end_line" not in match):
+                      raise ValueError("a snippet match is missing a required field")
+                  start, end = match["source_start_line"], match["source_end_line"]
+                  if not ((start is None and end is None)
+                          or (type(start) is int and type(end) is int and 0 < start <= end)):
+                      raise ValueError("a snippet match has an invalid line range")
+                  # Only an explicit true counts as ignored.
+                  if match["ignored"] is True:
+                      continue
+                  open_matches += 1
+                  if match["component"].strip().lower() not in known:
+                      uncovered += 1
+              return {"matches": len(matches), "not_ignored": open_matches, "missing_from_sbom": uncovered}
+
+          status, packages, gaps, snippets = "NOT_COMPUTED", {}, set(), None
           try:
               if os.environ["SCANNER_EXIT"] != "0" or os.environ["SBOM_STATE"] != "copied":
                   raise ValueError("the Pulse scan did not complete or produced no SBOM")
+              if os.environ.get("ANALYSIS") != "complete":
+                  raise ValueError("Detect did not confirm a complete analysis")
               path = os.path.join(WORK, "sbom.cdx.json")
               if os.path.getsize(path) > 32 * 1024 * 1024:
                   raise ValueError("the SBOM is larger than 32 MiB")
@@ -455,8 +600,17 @@ jobs:
                       current["purl"] = item["purl"]
               if len(packages) > 5000:
                   raise ValueError("more than 5000 packages")
+              snippet_state = os.environ.get("SNIPPET_STATE", "not-requested")
+              if snippet_state != "not-requested":
+                  if snippet_state != "copied":
+                      raise ValueError("the snippet export was requested but is missing")
+                  snippets = snippet_coverage({key[0] for key in packages})
+                  if snippets["missing_from_sbom"]:
+                      gaps.add("snippet_match_missing_from_sbom")
               status = "COMPUTED"
-          except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+          except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+              # A bundle that is not COMPUTED carries no packages.
+              packages, gaps, snippets = {}, set(), None
               print(f"::warning::No findings bundle: {error}.")
 
           pr = os.environ["PR_FROM_REF"]
@@ -465,7 +619,11 @@ jobs:
               "pr": int(pr) if pr else None, "head_sha": os.environ["HEAD_SHA"],
               "source": "pulse-sbom", "status": status,
               "packages": list(packages.values()), "unresolved": sorted(gaps),
-              "provenance": {"workflow_ref": os.environ["GITHUB_WORKFLOW_REF"], "ref": os.environ["GITHUB_REF"],
+              "coverage": {"build": False, "snippet_matching": True, "snippet_export": snippets},
+              # Self-reported: consumers confirm the run, ref and head through the GitHub API.
+              "provenance": {"workflow_ref": os.environ["GITHUB_WORKFLOW_REF"],
+                             "workflow_sha": os.environ.get("GITHUB_WORKFLOW_SHA", ""),
+                             "ref": os.environ["GITHUB_REF"],
                              "run_id": int(os.environ["GITHUB_RUN_ID"]),
                              "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])},
           }
@@ -785,18 +943,21 @@ jobs:
         id: verdict
         if: always() && steps.contract.outcome == 'success'
         env:
+          ANALYSIS: ${{ steps.analysis.outputs.analysis }}
           FINDINGS: ${{ steps.findings.outputs.status }}
           DECISION: ${{ steps.decision.outputs.status }}
         run: |
           set -euo pipefail
+          # ERROR unless every stage succeeded; each condition is re-checked here.
           verdict=ERROR
           decision_file="$OSRB_REVIEW_DIR/osrb-review-decision.json"
-          if [[ "$FINDINGS" == COMPUTED && "$DECISION" == DECIDED && -f "$decision_file" ]]; then
+          if [[ "$ANALYSIS" == complete && "$FINDINGS" == COMPUTED && "$DECISION" == DECIDED \
+            && -f "$decision_file" && ! -L "$decision_file" ]]; then
             needs=$(jq -r '.needs_review' "$decision_file")
             gaps=$(jq -r '.scanner_gaps | length' "$decision_file")
             if [[ "$needs" == 0 && "$gaps" == 0 ]]; then
               verdict=ALLOW
-            else
+            elif [[ "$needs" =~ ^[0-9]+$ && "$gaps" =~ ^[0-9]+$ ]]; then
               verdict=REVIEW_REQUIRED
             fi
           fi
@@ -819,27 +980,100 @@ jobs:
         env:
           VERDICT: ${{ steps.verdict.outputs.verdict || 'ERROR' }}
           FINDINGS: ${{ steps.findings.outputs.status || 'not computed' }}
-          PACKAGES: ${{ steps.findings.outputs.packages }}
-          NEEDS_REVIEW: ${{ steps.decision.outputs.needs_review }}
+          ANALYSIS: ${{ steps.analysis.outputs.analysis || 'not checked' }}
           SCANNER_EXIT: ${{ steps.scan.outputs.scanner_exit || 'not run' }}
+          PROJECT_NAME: ${{ steps.contract.outputs.project }}
           INPUT_FAILURE_POLICY: ${{ inputs.failure_policy }}
+          INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
         run: |
-          {
-            echo "## License scan (Pulse)"
-            echo
-            echo "| Check | Result |"
-            echo "| --- | --- |"
-            echo "| Verdict | ${VERDICT} |"
-            echo "| Failure policy | ${INPUT_FAILURE_POLICY} |"
-            echo "| Head | \`${HEAD_SHA}\` |"
-            echo "| Pulse exit | ${SCANNER_EXIT} |"
-            echo "| Findings | ${FINDINGS}${PACKAGES:+ (${PACKAGES} package(s))} |"
-            echo "| Need OSRB review | ${NEEDS_REVIEW:-n/a} |"
-            if [[ "$VERDICT" == REVIEW_REQUIRED ]]; then
-              echo
-              echo "Next step: a maintainer comments \`/osrb-review\` on the pull request."
-            fi
-          } >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          python3 -I -B - <<'PY'
+          import json
+          import os
+
+          WORK = os.environ.get("OSRB_REVIEW_DIR", "")
+
+          def load(name):
+              try:
+                  with open(os.path.join(WORK, name), encoding="utf-8") as handle:
+                      data = json.load(handle)
+              except (OSError, ValueError):
+                  return {}
+              return data if isinstance(data, dict) else {}
+
+          def code(value):
+              # Scanned names are untrusted: render them as code spans, printable ASCII only.
+              text = "".join(ch if " " <= ch <= "~" else "?" for ch in str(value))[:200]
+              return "`" + text.replace("`", "'").replace("|", "\\|") + "`"
+
+          def count(value):
+              return str(value) if type(value) is int and value >= 0 else "n/a"
+
+          findings, decision = load("findings.json"), load("osrb-review-decision.json")
+          decided = decision.get("status") == "DECIDED"
+          gaps = [g for g in decision.get("scanner_gaps", []) if isinstance(g, str)] if decided else []
+          needs = [p for p in decision.get("needs", []) if isinstance(p, dict)] if decided else []
+
+          # Tell a registration that was not found apart from one with no approvals yet.
+          reads = [c.get("status") for c in decision.get("http", [])
+                   if isinstance(c, dict) and str(c.get("call", "")).startswith("repos/osrb")]
+          if decision.get("status") == "ACCESS_DENIED":
+              baseline = "access denied"
+          elif not decided:
+              baseline = "not read"
+          elif not reads:
+              baseline = "not needed (no package left after the low-risk check)"
+          elif reads[-1] == 404:
+              baseline = "no inventory found: check nspect_id, program_version, source_pointer and the branch"
+          else:
+              baseline = "read"
+
+          export = (findings.get("coverage") or {}).get("snippet_export")
+          if isinstance(export, dict):
+              snippet = (f"{count(export.get('matches'))} match(es), {count(export.get('not_ignored'))} not ignored, "
+                         f"{count(export.get('missing_from_sbom'))} missing from the SBOM")
+          else:
+              snippet = "not requested"
+
+          lines = [
+              "## License scan (Pulse)", "",
+              "| Check | Result |", "| --- | --- |",
+              f"| Verdict | {os.environ['VERDICT']} |",
+              f"| Failure policy | {os.environ['INPUT_FAILURE_POLICY']} |",
+              f"| Head | `{os.environ['HEAD_SHA']}` |",
+              f"| Pulse exit | {os.environ['SCANNER_EXIT']} |",
+              f"| Detect analysis | {os.environ['ANALYSIS']} |",
+              f"| Findings | {os.environ['FINDINGS']} |",
+          ]
+          if decided:
+              lines += [
+                  f"| Packages | {count(decision.get('packages'))} |",
+                  f"| Low risk | {count(decision.get('low_risk'))} |",
+                  f"| Already approved | {count(decision.get('already_approved'))} |",
+                  f"| Need OSRB review | {count(decision.get('needs_review'))} |",
+                  f"| Scanner gaps | {', '.join(code(g) for g in gaps[:20]) or 'none'} |",
+              ]
+          lines += [
+              f"| Approvals on {code(os.environ['INPUT_REGISTERED_BRANCH'])} | {baseline} |",
+              f"| Snippet export | {snippet} |",
+              "| Coverage | Build tools are not run: dependencies that only a build resolves are not listed. |",
+              f"| Temporary Black Duck project | {code(os.environ['PROJECT_NAME'])} (removed by Pulse after the scan) |",
+          ]
+          if needs:
+              lines += ["", "### Packages that need OSRB review", ""]
+              lines += [f"- {code(p.get('name'))} {code(p.get('version'))}: "
+                        + ", ".join(code(v) for v in (p.get("licenses") or [])[:20] if isinstance(v, str))
+                        for p in needs[:50]]
+              total = decision.get("needs_review")
+              if type(total) is int and total > 50:
+                  lines.append(f"- and {total - 50} more in the findings bundle artifact")
+          if os.environ["VERDICT"] == "REVIEW_REQUIRED":
+              lines += ["", "Next step: a maintainer comments `/osrb-review` on the pull request."]
+          elif os.environ["VERDICT"] == "ERROR":
+              lines += ["", "The scan could not decide. Nothing was allowed; fix the cause and run it again."]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+              out.write("\n".join(lines) + "\n")
+          PY
 
       - name: Enforce the verdict
         if: always() && steps.contract.outcome == 'success'
