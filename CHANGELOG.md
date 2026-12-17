@@ -12,7 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
-- Pin the vulnerability scanner to the verified stable image with Source snippet export support.
+- Pin the vulnerability scanner to `0.5.3-charon.15` to handle terminal directories during snippet export.
 
 ## [0.5.0] - 2026-11-03
 
