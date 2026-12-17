@@ -10,13 +10,16 @@
 # so neither the trigger nor this workflow comes from the pull request. Nothing from the pull
 # request is checked out or run; its head SHA and metadata come from the GitHub API.
 #
-# This release is the first milestone (mode: dry-run). Commands are parsed and authorized,
-# the live pull request is resolved, and both commands read the pull request's nSpect
-# inventory through Charon and report it in one pull-request comment. License findings are
-# not computed and nothing is written to nSpect yet.
+# This release runs in mode dry-run. Commands are parsed and authorized, the live pull
+# request is resolved, and both commands read the pull request's nSpect inventory through
+# Charon and report it in one pull-request comment. Given license findings for the head,
+# /osrb-review also sorts them into low risk, already approved and needing OSRB review, and
+# uploads a filtered SBOM and an OSRB request sheet. No findings source is connected yet,
+# and nothing is written to nSpect.
 #
-# Prerequisites for the calling repository: an nv-gha-runners grant, and a Charon tenant that
-# lists the default-branch ref and GET /nspect/pm/api/v1.0/public/repos/osrb.
+# Prerequisites for the calling repository: an nv-gha-runners grant, and a Charon grant on
+# the default-branch ref for GET /nspect/pm/api/v1.0/public/repos/osrb and
+# POST /nspect/api/v2/public/osrb/license-classifications.
 
 name: OSRB Review (pull-request commands)
 
@@ -339,9 +342,168 @@ jobs:
             printf 'sbom_name=%s-%s\n' "$SBOM_NAME_PREFIX" "$PR_NUMBER"
           } >> "$GITHUB_OUTPUT"
 
-      # The findings interface. A later release fills findings.json with the package and license
-      # combinations that still need OSRB review for HEAD_SHA (recomputed in this job first, then
-      # read from the license gate's bundle). In dry-run nothing is computed.
+      - name: Write the nSpect client
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$OSRB_REVIEW_DIR/osrb_nspect.py" <<'PY'
+          """nSpect calls through the Charon loopback tunnel. Every call here is read only.
+
+          The OIDC token is requested for the Charon audience and kept in memory, never written out.
+          No proxy from the environment and no redirect is followed, so the token reaches only the
+          loopback tunnel. Response bodies stay in memory.
+          """
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          ORIGIN = "http://127.0.0.1:" + os.environ["CHARON_LOCAL_PORT"]
+          INVENTORY_ROUTE = "/nspect/pm/api/v1.0/public/repos/osrb"
+          CLASSIFICATION_ROUTE = "/nspect/api/v2/public/osrb/license-classifications"
+          LIMIT = 16 * 1024 * 1024
+          RETRY_STATUSES = (429, 502, 503, 504)
+          APPROVED = frozenset({"Approved", "Low Risk - Auto Approved"})
+          CLEAN_FLAGS = ("actionable", "missingLicense", "missingVersion", "missingNvbug", "missingDistributionMethod")
+
+
+          class NotFound(Exception):
+              """nSpect has no inventory for the selector."""
+
+
+          class AccessDenied(Exception):
+              """Charon or nSpect refused the call."""
+
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  raise ValueError("redirect refused")
+
+
+          _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+          _TOKEN = {"value": None, "at": 0.0}
+
+
+          def bounded(value, pattern=r"[A-Za-z0-9 @/()+,:;._-]{1,200}"):
+              return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+          def _token():
+              # GitHub OIDC tokens are short-lived; ask again rather than reuse an old one.
+              if _TOKEN["value"] is None or time.monotonic() - _TOKEN["at"] > 120:
+                  url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+                  parts = urllib.parse.urlsplit(url)
+                  if parts.scheme != "https" or not (parts.hostname or "").endswith(".actions.githubusercontent.com"):
+                      raise ValueError("unexpected OIDC provider")
+                  sep = "&" if parts.query else "?"
+                  req = urllib.request.Request(url + sep + "audience=charon.nvidia.com", headers={
+                      "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+                  with _OPENER.open(req, timeout=30) as resp:
+                      value = json.loads(resp.read(65536)).get("value")
+                  if not isinstance(value, str) or not value:
+                      raise ValueError("OIDC token unavailable")
+                  _TOKEN.update(value=value, at=time.monotonic())
+              return _TOKEN["value"]
+
+
+          def _call(method, route, payload, log, label):
+              """One JSON call, retried twice on transient statuses; both routes only read."""
+              for attempt in range(1, 4):
+                  req = urllib.request.Request(ORIGIN + route, method=method, data=json.dumps(payload).encode(),
+                      headers={"X-Charon-GHA-Token": _token(), "Content-Type": "application/json"})
+                  try:
+                      with _OPENER.open(req, timeout=45) as resp:
+                          status, raw = resp.status, resp.read(LIMIT + 1)
+                  except urllib.error.HTTPError as error:
+                      log.append({"call": label, "status": error.code, "attempt": attempt})
+                      if error.code in RETRY_STATUSES and attempt < 3:
+                          time.sleep(2 ** attempt)
+                          continue
+                      if error.code in (401, 403):
+                          raise AccessDenied() from None
+                      if error.code == 404:
+                          raise NotFound() from None
+                      raise ValueError(f"nSpect answered HTTP {error.code} to {label}") from None
+                  log.append({"call": label, "status": status, "attempt": attempt})
+                  if len(raw) > LIMIT:
+                      raise ValueError("response too large")
+                  return json.loads(raw)
+              raise ValueError(f"{label} kept failing")
+
+
+          def read_inventory(selector, log):
+              """Every page of GET repos/osrb for the selector: package rows with OSRB guidance."""
+              rows, total = [], None
+              for page in range(1, 100):
+                  try:
+                      body = _call("GET", f"{INVENTORY_ROUTE}?page={page}&pageSize=100", selector, log,
+                                   f"repos/osrb page {page}")
+                  except NotFound:
+                      if page == 1:
+                          raise
+                      raise ValueError("inventory disappeared during pagination") from None
+                  if not isinstance(body, dict) or body.get("success") is not True:
+                      raise ValueError("unexpected response envelope")
+                  batch = (body.get("data") or {}).get("packages")
+                  if not isinstance(batch, list):
+                      raise ValueError("unexpected response envelope")
+                  if total is None:
+                      total = body.get("total")
+                  if type(total) is not int or total < 0 or body.get("total") != total:
+                      raise ValueError("unstable pagination")
+                  rows.extend(r for r in batch if isinstance(r, dict))
+                  if body.get("has_next") is False:
+                      if len(rows) != total:
+                          raise ValueError("incomplete pagination")
+                      return rows
+                  if body.get("has_next") is not True:
+                      raise ValueError("missing pagination state")
+              raise ValueError("inventory exceeds 99 pages")
+
+
+          def classify(licenses, log):
+              """nSpect's license classification: True when a license is permissive and not proprietary."""
+              result = {}
+              values = sorted(set(licenses))
+              for start in range(0, len(values), 200):
+                  batch = values[start:start + 200]
+                  body = _call("POST", CLASSIFICATION_ROUTE, {"licenses": batch}, log, "license-classifications")
+                  rows = body.get("data") if isinstance(body, dict) and body.get("success") is True else None
+                  if not isinstance(rows, list) or len(rows) != len(batch):
+                      raise ValueError("license classification does not match the request")
+                  for value, row in zip(batch, rows):
+                      if (not isinstance(row, dict) or row.get("license") != value
+                              or type(row.get("isPermissive")) is not bool
+                              or type(row.get("isProprietary")) is not bool):
+                          raise ValueError("license classification does not match the request")
+                      result[value] = row["isPermissive"] and not row["isProprietary"]
+              return result
+
+
+          def approved_package_licenses(rows):
+              """(name, license set) pairs nSpect already approves on a branch; the version is ignored.
+
+              A row counts only when its guidance is approved and every completeness flag is
+              explicitly false. Any other row for the same pair blocks reuse.
+              """
+              approved, blocked = set(), set()
+              for row in rows:
+                  name, values = row.get("name"), row.get("licenses")
+                  if (not isinstance(name, str) or not name.strip() or not isinstance(values, list) or not values
+                          or any(not isinstance(v, str) or not v.strip() for v in values)):
+                      continue
+                  key = (name.strip(), tuple(sorted({v.strip() for v in values})))
+                  clean = row.get("osrbGuidance") in APPROVED and all(row.get(flag) is False for flag in CLEAN_FLAGS)
+                  (approved if clean else blocked).add(key)
+              return approved - blocked
+          PY
+
+      # The findings interface: the package and license combinations a scanner found for
+      # HEAD_SHA. Until a findings source is connected the status stays NOT_COMPUTED and the
+      # decision step does not run.
       - name: Prepare license findings
         id: findings
         if: env.COMMAND == 'review'
@@ -350,7 +512,7 @@ jobs:
           umask 077
           jq -n --arg head "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson pr "$PR_NUMBER" \
             '{schema_version: 1, repository: $repo, pr: $pr, head_sha: $head,
-              source: "not-computed", status: "NOT_COMPUTED", unresolved: [], file_only_findings: []}' \
+              source: "not-connected", status: "NOT_COMPUTED", packages: [], unresolved: []}' \
             > "$OSRB_REVIEW_DIR/findings.json"
           echo "status=NOT_COMPUTED" >> "$GITHUB_OUTPUT"
 
@@ -415,47 +577,17 @@ jobs:
         run: |
           set -euo pipefail
           umask 077
-          python3 -I - <<'PY'
+          python3 -I -B - <<'PY'
           """Read every page of the pull request's named nSpect inventory, read only.
 
-          The OIDC token is requested per call for the Charon audience and never written out.
-          No proxy from the environment and no redirect is followed, so the token reaches only
-          the loopback tunnel. Response bodies stay in memory; the summary keeps bounded fields.
+          The summary keeps bounded fields only.
           """
           import json
           import os
-          import re
-          import urllib.error
-          import urllib.parse
-          import urllib.request
+          import sys
 
-          ORIGIN = "http://127.0.0.1:" + os.environ["CHARON_LOCAL_PORT"]
-          ROUTE = "/nspect/pm/api/v1.0/public/repos/osrb"
-          LIMIT = 16 * 1024 * 1024
-          APPROVED = {"Approved", "Low Risk - Auto Approved"}
-
-          class NoRedirect(urllib.request.HTTPRedirectHandler):
-              def redirect_request(self, *args, **kwargs):
-                  raise ValueError("redirect refused")
-
-          OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-
-          def oidc_token():
-              url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
-              host = urllib.parse.urlsplit(url).hostname or ""
-              if urllib.parse.urlsplit(url).scheme != "https" or not host.endswith(".actions.githubusercontent.com"):
-                  raise ValueError("unexpected OIDC provider")
-              sep = "&" if urllib.parse.urlsplit(url).query else "?"
-              req = urllib.request.Request(url + sep + "audience=charon.nvidia.com", headers={
-                  "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
-              with OPENER.open(req, timeout=30) as resp:
-                  value = json.loads(resp.read(65536)).get("value")
-              if not isinstance(value, str) or not value:
-                  raise ValueError("OIDC token unavailable")
-              return value
-
-          def bounded(value, pattern=r"[A-Za-z0-9 @/()+,:;._-]{1,200}"):
-              return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+          sys.path.insert(0, os.environ["OSRB_REVIEW_DIR"])
+          import osrb_nspect as nspect  # noqa: E402
 
           selector = {
               "nspect_id": os.environ["INPUT_NSPECT_ID"],
@@ -467,57 +599,25 @@ jobs:
           summary = {"schema_version": 1, "command": os.environ["COMMAND"],
                      "head_sha": os.environ["HEAD_SHA"], "sbom_name": os.environ["SBOM_NAME"],
                      "inventory": "ERROR", "http": [], "packages": []}
-          rows, total, state = [], None, "ERROR"
+          rows, state = [], "ERROR"
           try:
-              token = oidc_token()
-              for page in range(1, 100):
-                  req = urllib.request.Request(f"{ORIGIN}{ROUTE}?page={page}&pageSize=100", method="GET",
-                      data=json.dumps(selector).encode(),
-                      headers={"X-Charon-GHA-Token": token, "Content-Type": "application/json"})
-                  try:
-                      with OPENER.open(req, timeout=45) as resp:
-                          summary["http"].append({"page": page, "status": resp.status})
-                          raw = resp.read(LIMIT + 1)
-                  except urllib.error.HTTPError as error:
-                      summary["http"].append({"page": page, "status": error.code})
-                      if error.code == 404 and page == 1:
-                          summary["inventory"] = "NOT_FOUND"
-                          break
-                      if error.code in (401, 403):
-                          summary["inventory"] = "ACCESS_DENIED"
-                          break
-                      raise ValueError(f"nSpect answered HTTP {error.code}") from None
-                  if len(raw) > LIMIT:
-                      raise ValueError("response too large")
-                  body = json.loads(raw)
-                  batch = (body.get("data") or {}).get("packages") if isinstance(body, dict) else None
-                  if body.get("success") is not True or not isinstance(batch, list):
-                      raise ValueError("unexpected response envelope")
-                  if total is None:
-                      total = body.get("total")
-                  if type(total) is not int or total < 0 or body.get("total") != total:
-                      raise ValueError("unstable pagination")
-                  rows.extend(r for r in batch if isinstance(r, dict))
-                  if body.get("has_next") is False:
-                      if len(rows) != total:
-                          raise ValueError("incomplete pagination")
-                      summary["inventory"] = "FOUND" if rows else "NOT_FOUND"
-                      break
-                  if body.get("has_next") is not True:
-                      raise ValueError("missing pagination state")
-              else:
-                  raise ValueError("inventory exceeds 99 pages")
+              rows = nspect.read_inventory(selector, summary["http"])
+              summary["inventory"] = "FOUND" if rows else "NOT_FOUND"
+          except nspect.NotFound:
+              summary["inventory"] = "NOT_FOUND"
+          except nspect.AccessDenied:
+              summary["inventory"] = "ACCESS_DENIED"
           except Exception as error:
-              summary["failure"] = bounded(str(error)) or type(error).__name__
+              summary["failure"] = nspect.bounded(str(error)) or type(error).__name__
 
           for row in rows[:500]:
               bug = row.get("osrbBug")
               licenses = row.get("licenses") if isinstance(row.get("licenses"), list) else []
               summary["packages"].append({
-                  "name": bounded(row.get("name")),
-                  "version": bounded(row.get("version")),
-                  "licenses": [bounded(v) for v in licenses[:5]],
-                  "guidance": bounded(row.get("osrbGuidance")),
+                  "name": nspect.bounded(row.get("name")),
+                  "version": nspect.bounded(row.get("version")),
+                  "licenses": [nspect.bounded(v) for v in licenses[:5]],
+                  "guidance": nspect.bounded(row.get("osrbGuidance")),
                   "has_bug": isinstance(bug, dict) and type(bug.get("bugId")) is int,
               })
           packages = summary["packages"]
@@ -530,9 +630,9 @@ jobs:
               state = "DRY_RUN_COMPLETE"
           elif summary["inventory"] == "NOT_FOUND":
               state = "NOT_REQUESTED"
-          elif all(p["guidance"] in APPROVED for p in packages):
+          elif all(p["guidance"] in nspect.APPROVED for p in packages):
               state = "APPROVED"
-          elif all(p["guidance"] in APPROVED or (p["guidance"] == "OSRB Bug Required" and p["has_bug"])
+          elif all(p["guidance"] in nspect.APPROVED or (p["guidance"] == "OSRB Bug Required" and p["has_bug"])
                    for p in packages):
               state = "PENDING"
           else:
@@ -548,6 +648,159 @@ jobs:
                 f"{summary['associated_count']} with an OSRB bug; state {state}.")
           PY
 
+      - name: Decide which findings need OSRB review
+        id: decision
+        if: env.COMMAND == 'review' && steps.findings.outputs.status == 'COMPUTED'
+        env:
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          INPUT_PROGRAM_VERSION: ${{ inputs.program_version }}
+          INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
+          SOURCE_POINTER: ${{ steps.contract.outputs.source_pointer }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B - <<'PY'
+          """Split the findings into low risk, already approved and needing OSRB review, read only.
+
+          Low risk comes from nSpect's license classification (permissive and not proprietary).
+          Already approved means the registered branch has a clean, approved row for the same
+          package and license set; the version is ignored because nSpect reuses approvals across
+          versions. The rest is written as a filtered CycloneDX SBOM and an OSRB request sheet.
+          """
+          import csv
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          import uuid
+
+          sys.path.insert(0, os.environ["OSRB_REVIEW_DIR"])
+          import osrb_nspect as nspect  # noqa: E402
+
+          WORK = os.environ["OSRB_REVIEW_DIR"]
+          HEAD = os.environ["HEAD_SHA"]
+          TEXT = re.compile(r"[\x20-\x7e]{1,256}")
+          PURL = re.compile(r"pkg:[\x21-\x7e]{1,1020}")
+          NOT_A_LICENSE = {"UNKNOWN", "NOASSERTION", "NONE"}
+          SHEET_COLUMNS = ["Package", "Version", "License", "Package URL", "Distribution method",
+                           "Used with NVIDIA proprietary code", "Origin", "Comments"]
+
+          def clean(value):
+              if not isinstance(value, str) or not TEXT.fullmatch(value) or not value.strip():
+                  raise ValueError("the findings contain an empty or unprintable value")
+              return value.strip()
+
+          def load_findings():
+              with open(os.path.join(WORK, "findings.json"), encoding="utf-8") as handle:
+                  data = json.load(handle)
+              if (not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("status") != "COMPUTED"
+                      or data.get("repository") != os.environ["GITHUB_REPOSITORY"] or data.get("head_sha") != HEAD):
+                  raise ValueError("the findings are not for this pull request head")
+              items, gaps = data.get("packages"), data.get("unresolved")
+              if not isinstance(items, list) or len(items) > 5000 or not isinstance(gaps, list) or len(gaps) > 100:
+                  raise ValueError("the findings are malformed")
+              packages = {}
+              for item in items:
+                  values = item.get("licenses") if isinstance(item, dict) else None
+                  if not isinstance(values, list) or not 1 <= len(values) <= 20:
+                      raise ValueError("the findings are malformed")
+                  name, version = clean(item.get("name")), clean(item.get("version"))
+                  licenses = tuple(sorted({clean(v) for v in values}))
+                  if any(v.upper() in NOT_A_LICENSE or "licenseref" in v.lower() for v in licenses):
+                      raise ValueError("the findings carry an unresolved license; the scanner must report it as a gap")
+                  purl = item.get("purl")
+                  if purl is not None and (not isinstance(purl, str) or not PURL.fullmatch(purl)):
+                      raise ValueError("the findings carry an invalid package URL")
+                  packages[(name, version, licenses)] = {"name": name, "version": version,
+                                                         "licenses": licenses, "purl": purl}
+              return list(packages.values()), [g for g in (nspect.bounded(x) for x in gaps) if g]
+
+          def write_sbom(needs):
+              bom = {
+                  "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+                  "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+                  "metadata": {
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "component": {"type": "application", "bom-ref": "subject",
+                                    "name": os.environ["GITHUB_REPOSITORY"], "version": HEAD},
+                      "properties": [{"name": "ghf:osrb:pull-request", "value": os.environ["PR_NUMBER"]},
+                                     {"name": "ghf:osrb:content", "value": "packages that need OSRB review"}],
+                  },
+                  # License names are kept exactly as the scanner reported them.
+                  "components": [dict({"type": "library", "bom-ref": f"pkg-{index}", "name": p["name"],
+                                       "version": p["version"],
+                                       "licenses": [{"license": {"name": v}} for v in p["licenses"]]},
+                                      **({"purl": p["purl"]} if p["purl"] else {}))
+                                 for index, p in enumerate(needs, 1)],
+              }
+              with open(os.path.join(WORK, "osrb-review-sbom.cdx.json"), "w", encoding="utf-8") as handle:
+                  json.dump(bom, handle, indent=2)
+
+          def sheet_cell(value):
+              # Scanned names come from the pull request; keep spreadsheet apps from reading formulas.
+              return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+          def write_sheet(needs):
+              with open(os.path.join(WORK, "osrb-review-request.csv"), "w", newline="", encoding="utf-8") as handle:
+                  writer = csv.writer(handle)
+                  writer.writerow(SHEET_COLUMNS)
+                  for p in needs:
+                      writer.writerow([sheet_cell(p["name"]), sheet_cell(p["version"]),
+                                       sheet_cell("; ".join(p["licenses"])), sheet_cell(p["purl"] or ""),
+                                       "", "", "", ""])
+
+          decision = {"schema_version": 1, "head_sha": HEAD, "status": "ERROR", "http": []}
+          try:
+              packages, gaps = load_findings()
+              low = nspect.classify([v for p in packages for v in p["licenses"]], decision["http"]) if packages else {}
+              remaining = [p for p in packages if not all(low[v] for v in p["licenses"])]
+              approved = set()
+              if remaining:
+                  baseline = {"nspect_id": os.environ["INPUT_NSPECT_ID"],
+                              "programVersionName": os.environ["INPUT_PROGRAM_VERSION"],
+                              "sourcePointer": os.environ["SOURCE_POINTER"],
+                              "branch": os.environ["INPUT_REGISTERED_BRANCH"]}
+                  try:
+                      approved = nspect.approved_package_licenses(nspect.read_inventory(baseline, decision["http"]))
+                  except nspect.NotFound:
+                      approved = set()
+              needs = [p for p in remaining if (p["name"], p["licenses"]) not in approved]
+              decision.update(status="DECIDED", packages=len(packages), low_risk=len(packages) - len(remaining),
+                              already_approved=len(remaining) - len(needs), needs_review=len(needs),
+                              scanner_gaps=gaps,
+                              needs=[{"name": p["name"], "version": p["version"], "licenses": list(p["licenses"])}
+                                     for p in needs[:200]])
+              if needs:
+                  write_sbom(needs)
+                  write_sheet(needs)
+          except nspect.AccessDenied:
+              decision["status"] = "ACCESS_DENIED"
+          except Exception as error:
+              decision["failure"] = nspect.bounded(str(error)) or type(error).__name__
+
+          with open(os.path.join(WORK, "osrb-review-decision.json"), "w", encoding="utf-8") as handle:
+              json.dump(decision, handle, indent=2)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"status={decision['status']}\nneeds_review={decision.get('needs_review', '')}\n")
+          if decision["status"] == "DECIDED":
+              print(f"{decision['packages']} package(s): {decision['low_risk']} low risk, "
+                    f"{decision['already_approved']} already approved, {decision['needs_review']} need OSRB review.")
+          else:
+              print(f"License decision {decision['status']}: {decision.get('failure', 'access denied')}.")
+          PY
+
+      - name: Upload the OSRB review files
+        if: steps.decision.outputs.status == 'DECIDED' && steps.decision.outputs.needs_review != '0'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: osrb-review-pr${{ env.PR_NUMBER }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.OSRB_REVIEW_DIR }}/osrb-review-sbom.cdx.json
+            ${{ env.OSRB_REVIEW_DIR }}/osrb-review-request.csv
+          if-no-files-found: error
+          retention-days: 30
+
       - name: Update the pull request's OSRB comment
         if: always() && steps.inventory.outcome == 'success'
         env:
@@ -558,21 +811,38 @@ jobs:
         run: |
           set -euo pipefail
           body_file="$OSRB_REVIEW_DIR/comment.md"
-          SUMMARY_FILE="$OSRB_REVIEW_DIR/osrb-review-summary.json" BODY_FILE="$body_file" python3 -I - <<'PY'
+          SUMMARY_FILE="$OSRB_REVIEW_DIR/osrb-review-summary.json" \
+            DECISION_FILE="$OSRB_REVIEW_DIR/osrb-review-decision.json" \
+            BODY_FILE="$body_file" python3 -I - <<'PY'
           """Render the one OSRB comment the workflow keeps on a pull request.
 
-          The nSpect ID and internal links stay out of it: pull requests can be public.
+          The nSpect ID and internal links stay out of it: pull requests can be public. Package
+          fields go in code spans, since scanned names come from the pull request and must not
+          mention people or render links.
           """
           import json
           import os
 
           summary = json.load(open(os.environ["SUMMARY_FILE"], encoding="utf-8"))
+          decision = None
+          if os.path.exists(os.environ["DECISION_FILE"]):
+              decision = json.load(open(os.environ["DECISION_FILE"], encoding="utf-8"))
           state, command = summary["state"], summary["command"]
           marker = json.dumps({"command": command, "head": summary["head_sha"], "state": state,
                                "sbom": summary["sbom_name"], "mode": os.environ["INPUT_MODE"]},
                               separators=(",", ":"))
           def cell(value):
-              return (value or "unprintable").replace("|", "\\|")
+              if not value:
+                  return "unprintable"
+              return "`" + value.replace("`", "'").replace("|", "\\|") + "`"
+          def package_rows(packages, last_column):
+              rows = ["", f"| Package | Version | License | {last_column[0]} |", "| --- | --- | --- | --- |"]
+              rows += [f"| {cell(p['name'])} | {cell(p['version'])} | "
+                       f"{cell(', '.join(v for v in p['licenses'] if v) or None)} | {last_column[1](p)} |"
+                       for p in packages[:50]]
+              if len(packages) > 50:
+                  rows += ["", f"…and {len(packages) - 50} more in the run's artifacts."]
+              return rows
           inventory = {
               "FOUND": f"{summary['package_count']} package(s), {summary['associated_count']} with an OSRB bug",
               "NOT_FOUND": "not found (no OSRB review requested for this pull request yet)",
@@ -586,18 +856,29 @@ jobs:
                    "",
                    "| | |", "| --- | --- |",
                    f"| nSpect inventory | `{summary['sbom_name']}` on `{os.environ['INPUT_REGISTERED_BRANCH']}`: {inventory} |"]
-          if command == "review":
-              lines += ["| License findings | not computed (dry run) |", "",
+          if command == "review" and decision is None:
+              lines += ["| License findings | not computed: no findings source is connected yet |", "",
                         "This was a dry run: no license findings were computed and nothing was written "
                         "to nSpect. Requesting OSRB review from a pull request arrives in a later release."]
+          elif command == "review" and decision["status"] != "DECIDED":
+              reason = "Charon refused the request" if decision["status"] == "ACCESS_DENIED" \
+                  else decision.get("failure") or "nSpect error"
+              lines += [f"| License findings | could not be decided: {reason} |"]
+          elif command == "review":
+              lines += [f"| License findings | {decision['packages']} package(s): {decision['low_risk']} low risk, "
+                        f"{decision['already_approved']} already approved, "
+                        f"**{decision['needs_review']} need OSRB review** |"]
+              if decision["scanner_gaps"]:
+                  lines += [f"| Scanner gaps | {', '.join(decision['scanner_gaps'])} |"]
+              if decision["needs"]:
+                  lines += package_rows(decision["needs"], ("Needs", lambda p: "OSRB review"))
+                  lines += ["", "The filtered SBOM and a prefilled OSRB request sheet are in the run's artifacts."]
+              lines += ["", "This was a dry run: nothing was written to nSpect."]
           else:
               pending = [p for p in summary["packages"]
-                         if p["guidance"] not in ("Approved", "Low Risk - Auto Approved")][:50]
+                         if p["guidance"] not in ("Approved", "Low Risk - Auto Approved")]
               if pending:
-                  lines += ["", "| Package | Version | License | OSRB guidance |", "| --- | --- | --- | --- |"]
-                  lines += [f"| {cell(p['name'])} | {cell(p['version'])} | "
-                            f"{cell(', '.join(v for v in p['licenses'] if v) or None)} | {cell(p['guidance'])} |"
-                            for p in pending]
+                  lines += package_rows(pending, ("OSRB guidance", lambda p: cell(p["guidance"])))
               lines += ["", "OSRB bug status in nSpect refreshes nightly, so a recent approval can take up to "
                         "a day to show here."]
           lines += ["", f"[Workflow run]({os.environ['RUN_URL']})"]
@@ -620,6 +901,8 @@ jobs:
           STATE: ${{ steps.inventory.outputs.state || 'unavailable' }}
           INVENTORY: ${{ steps.inventory.outputs.inventory || 'unavailable' }}
           FINDINGS: ${{ steps.findings.outputs.status || 'not applicable' }}
+          DECISION: ${{ steps.decision.outputs.status || 'not run' }}
+          NEEDS_REVIEW: ${{ steps.decision.outputs.needs_review }}
           INPUT_ENVIRONMENT: ${{ inputs.environment }}
           INPUT_MODE: ${{ inputs.mode }}
         run: |
@@ -634,6 +917,7 @@ jobs:
             echo "| Requested by | ${LOGIN} |"
             echo "| nSpect inventory | ${INVENTORY} |"
             echo "| License findings | ${FINDINGS} |"
+            echo "| License decision | ${DECISION}${NEEDS_REVIEW:+ (${NEEDS_REVIEW} need OSRB review)} |"
             echo "| State | ${STATE} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -642,7 +926,15 @@ jobs:
         env:
           STATE: ${{ steps.inventory.outputs.state }}
         run: |
-          echo "::error::The nSpect inventory could not be read (${STATE}). The calling repository's Charon tenant must list the default-branch ref and GET /nspect/pm/api/v1.0/public/repos/osrb."
+          echo "::error::The nSpect inventory could not be read (${STATE}). Charon must grant the calling repository GET /nspect/pm/api/v1.0/public/repos/osrb on its default-branch ref (tenant or enterprise grant)."
+          exit 1
+
+      - name: Fail when the license decision could not be made
+        if: steps.decision.outputs.status == 'ACCESS_DENIED' || steps.decision.outputs.status == 'ERROR'
+        env:
+          DECISION: ${{ steps.decision.outputs.status }}
+        run: |
+          echo "::error::The license decision could not be made (${DECISION}). It needs POST /nspect/api/v2/public/osrb/license-classifications and GET /nspect/pm/api/v1.0/public/repos/osrb through Charon, and findings for the current head."
           exit 1
 
       - name: Remove temporary state

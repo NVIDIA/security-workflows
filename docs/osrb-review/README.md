@@ -13,10 +13,12 @@ full 40-character head SHA (`/osrb-review <sha>`); the command is refused if the
 moved on since. Edited comments are ignored.
 
 > **Release status: dry run.** In this release both commands are authorized, resolve the live pull
-> request, and read the pull request's nSpect inventory through Charon. `/osrb-review` does **not**
-> compute license findings or write anything to nSpect yet; it reports what it would act on.
-> `/osrb-status` reports the OSRB guidance of whatever the inventory holds. Requesting the review
-> (SBOM upload, OSRB request, association) arrives in a later release.
+> request, and read the pull request's nSpect inventory through Charon. `/osrb-status` reports the
+> OSRB guidance of whatever the inventory holds. Given license findings for the head, `/osrb-review`
+> decides which packages need OSRB review and uploads a filtered SBOM and an OSRB request sheet as
+> run artifacts. **No findings source is connected yet**, so it currently reports "not computed".
+> Nothing is written to nSpect. Requesting the review (SBOM upload, OSRB request, association)
+> arrives in a later release.
 
 ## How it works
 
@@ -37,6 +39,25 @@ moved on since. Edited comments are ignored.
 
 Each pull request gets its own named nSpect inventory, `ghf-pr-<number>`, under the repository's
 registered branch. Later releases upload review SBOMs into it.
+
+### How `/osrb-review` decides what needs review
+
+The input is the findings for the head: package name, version, license set and optional package
+URL. Scanner gaps, such as a package with no usable license, are reported separately.
+
+1. **Low risk.** nSpect classifies every license
+   (`POST /nspect/api/v2/public/osrb/license-classifications`). A package whose licenses are all
+   permissive and not proprietary needs no review.
+2. **Already approved.** For the rest, the workflow reads the registered branch's inventory. A
+   package is already approved when that inventory has an approved row for the same name and license
+   set, with every completeness flag clear. The version is ignored, as nSpect reuses approvals across
+   versions. Any other row for the same pair blocks the reuse.
+3. **Needs OSRB review.** Everything else. The run uploads `osrb-review-sbom.cdx.json` (CycloneDX 1.5,
+   these packages only) and `osrb-review-request.csv`. The sheet is prefilled with package, version,
+   license and package URL; the maintainer fills distribution method, use with NVIDIA proprietary
+   code, origin and comments. Cells that start like a formula are prefixed with `'`.
+
+The comment shows the three counts and up to 50 packages that need review, in code spans.
 
 ## Listener template
 
@@ -91,12 +112,15 @@ Outputs: `command` (`review`, `status`, or empty), `authorized`, and `state`:
 
 | `state` | Meaning |
 | --- | --- |
-| `DRY_RUN_COMPLETE` | `/osrb-review` read the inventory; nothing was written |
+| `DRY_RUN_COMPLETE` | `/osrb-review` read the inventory (and decided the findings, when present); nothing was written |
 | `NOT_REQUESTED` | `/osrb-status`: no inventory exists for this pull request yet |
 | `APPROVED` | `/osrb-status`: every package is *Approved* or *Low Risk – Auto Approved* |
 | `PENDING` | `/osrb-status`: the remaining packages need OSRB and have an associated OSRB bug |
 | `ACTION_REQUIRED` | `/osrb-status`: a package needs action (no bug yet, SBOM correction, distribution method, conditional approval, legal review) |
 | `ACCESS_DENIED` / `ERROR` | nSpect could not be read; the job fails |
+
+When `/osrb-review` has findings but cannot classify them or read the registered branch, the job also
+fails and the comment says the findings could not be decided.
 
 OSRB bug status in nSpect refreshes nightly, so a recent approval can take up to a day to show.
 
@@ -104,14 +128,17 @@ OSRB bug status in nSpect refreshes nightly, so a recent approval can take up to
 
 - An nv-gha-runners grant for the repository.
 - Repository variables `NSPECT_ID` and `NSPECT_PROGRAM_VERSION`.
-- A Charon tenant that lists the **default-branch ref** (`issue_comment` runs there) and allows
-  `GET /nspect/pm/api/v1.0/public/repos/osrb`. Later releases add the nSpect write routes and the
-  Pulse upload routes, scoped to this workflow.
+- A Charon grant on the **default-branch ref** (`issue_comment` runs there) for
+  `GET /nspect/pm/api/v1.0/public/repos/osrb` and
+  `POST /nspect/api/v2/public/osrb/license-classifications`. Charon's `nvidia` enterprise grant already
+  covers both for the repositories it lists; other repositories need adding there or a tenant grant.
+  Later releases add the nSpect write routes and the Pulse upload routes.
 
 ## Roadmap
 
 | Milestone | Scope |
 | --- | --- |
-| M1 (this release) | Listener contract, authorization, live pull-request context, read-only inventory, one comment, `/osrb-status` |
-| M2 | `/osrb-review` writes in Stage: license findings for the head (computed in the job, later read from the license gate), filtered SBOM upload to `ghf-pr-<number>`, lookup before create, one OSRB request, association, readback, OSRB spreadsheet artifact, `license/osrb` commit status |
-| M3 | Reconciliation of uncertain writes, contract tests, `/osrb-status` commit status, production Charon routes, pilot repository |
+| M1 | Listener contract, authorization, live pull-request context, read-only inventory, one comment, `/osrb-status` |
+| M2a (this release) | Read-only decision: license classification, reuse of the registered branch's approvals, filtered SBOM and OSRB request sheet as artifacts |
+| M2b | Findings source for the head; `/osrb-review` writes in Stage: filtered SBOM upload to `ghf-pr-<number>`, lookup before create, one OSRB request, association, readback, `license/osrb` commit status |
+| M3 | Reconciliation of uncertain writes, contract tests, `/osrb-status` commit status, production pilot |
