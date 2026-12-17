@@ -683,8 +683,11 @@ jobs:
           TEXT = re.compile(r"[\x20-\x7e]{1,256}")
           PURL = re.compile(r"pkg:[\x21-\x7e]{1,1020}")
           NOT_A_LICENSE = {"UNKNOWN", "NOASSERTION", "NONE"}
-          SHEET_COLUMNS = ["Package", "Version", "License", "Package URL", "Distribution method",
-                           "Used with NVIDIA proprietary code", "Origin", "Comments"]
+          # The "Table of SW Components" columns of OSRB's NVBug spreadsheet template.
+          SHEET_COLUMNS = ["Package / Component Name", "Version", "License", "Link to Component's License",
+                           "Method of Distribution", "Usage Method with NV proprietary code", "Comments",
+                           "Location where component was downloaded from",
+                           "Link to internal IT Controlled Repository"]
 
           def clean(value):
               if not isinstance(value, str) or not TEXT.fullmatch(value) or not value.strip():
@@ -746,9 +749,10 @@ jobs:
                   writer = csv.writer(handle)
                   writer.writerow(SHEET_COLUMNS)
                   for p in needs:
+                      comment = f"Package URL: {p['purl']}" if p["purl"] else ""
                       writer.writerow([sheet_cell(p["name"]), sheet_cell(p["version"]),
-                                       sheet_cell("; ".join(p["licenses"])), sheet_cell(p["purl"] or ""),
-                                       "", "", "", ""])
+                                       sheet_cell("; ".join(p["licenses"])), "", "", "",
+                                       sheet_cell(comment), "", ""])
 
           decision = {"schema_version": 1, "head_sha": HEAD, "status": "ERROR", "http": []}
           try:

@@ -53,9 +53,11 @@ URL. Scanner gaps, such as a package with no usable license, are reported separa
    set, with every completeness flag clear. The version is ignored, as nSpect reuses approvals across
    versions. Any other row for the same pair blocks the reuse.
 3. **Needs OSRB review.** Everything else. The run uploads `osrb-review-sbom.cdx.json` (CycloneDX 1.5,
-   these packages only) and `osrb-review-request.csv`. The sheet is prefilled with package, version,
-   license and package URL; the maintainer fills distribution method, use with NVIDIA proprietary
-   code, origin and comments. Cells that start like a formula are prefixed with `'`.
+   these packages only) and `osrb-review-request.csv`, which has the columns of the "Table of SW
+   Components" in OSRB's NVBug spreadsheet template. Package name, version and license are prefilled,
+   and the package URL goes in Comments. The maintainer fills the license link, method of
+   distribution, usage with NVIDIA proprietary code, download location and internal repository link.
+   Cells that start like a formula are prefixed with `'`.
 
 The comment shows the three counts and up to 50 packages that need review, in code spans.
 
