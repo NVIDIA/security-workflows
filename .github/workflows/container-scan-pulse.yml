@@ -132,9 +132,9 @@ jobs:
     outputs:
       call_key: ${{ steps.contract.outputs.call_key }}
     env:
-      # Approved release (pulse-container-scanner v6.5.11). Pinned by digest because the scanner
+      # Approved release (pulse-container-scanner v6.5.12). Pinned by digest because the scanner
       # receives the job's OIDC request credentials; callers cannot substitute it.
-      SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-container-scanner-cli@sha256:f8d71b597ff514c91f08a4b64dea6af4d303d5a9695007864b5ac56d421ba94a
+      SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-container-scanner-cli@sha256:e4c33c197bc3fe9ac4a3dbbb413b9b614c7f9d84f0f6322ca1648cc8b943ce74
       SCANNER_IMAGE_ALLOWED_REGISTRY: nvcr.io
       # The production Charon tunnel, fixed so a caller's variables cannot send the scan, or the
       # job's OIDC token, through another proxy.
