@@ -10,10 +10,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 - Optional full-release snippet matching and a separate validated JSON artifact, forwarded through the suite. PR scans remain RAPID-only; snippet scans cannot write inventory.
 
-### Changed
-
-- Pin the vulnerability scanner to `0.5.3-charon.15` to handle terminal directories during snippet export.
-
 ## [0.5.0] - 2026-11-03
 
 Additive release: two reusable workflows (vulnerability, malware) and one pre-commit hook (GuardWords). Existing suite callers need no change — `enable-vuln-scan` and `enable-malware-scan` default to false, and the scans' permissions (`contents: read` + `id-token: write` for the vulnerability scan, `id-token: write` alone for the malware scan) are already inside the suite's permission union.

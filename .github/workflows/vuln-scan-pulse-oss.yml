@@ -171,7 +171,7 @@ jobs:
     env:
       # Pinned by digest because the scanner receives the job's OIDC request credentials;
       # callers cannot substitute it.
-      SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-oss-cli@sha256:051158b8c19409f5d60c3d0f196810e773c309416d4f2ad2547e540e014b0408  # 0.5.3-charon.15
+      SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-oss-cli@sha256:a965d92fa8462ade2117ba1019b1a192f764d919c338a2d6b2d6b1d9a5352823  # 0.5.3-charon.13
       SCANNER_IMAGE_ALLOWED_REGISTRY: nvcr.io
       CHARON_PROXY_SERVER: ext-nv-prd-apps.teleport.sh:443
       CHARON_JOIN_TOKEN: charon-gha-runners
