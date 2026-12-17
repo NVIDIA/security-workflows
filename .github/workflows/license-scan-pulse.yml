@@ -1,0 +1,878 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Security Workflows — License scan (Pulse) reusable workflow.
+#
+# Scans the caller's tree with Pulse (Black Duck detectors plus signature and snippet matching)
+# without writing inventory: the temporary Black Duck project is removed after the SBOM export.
+# The SBOM becomes the findings bundle (package, version, license set, package URL, scanner gaps),
+# and each finding is decided against nSpect exactly as /osrb-review decides it: low risk (license
+# classification), already approved (the registered branch's approvals) or needing OSRB review.
+#
+# The bundle is uploaded for osrb-review.yml, which takes its findings from this job rather than
+# scanning in its own comment-triggered job.
+#
+# Runs on push to copy-pr-bot mirrors (refs/heads/pull-request/<N>) and to the registered branch.
+# Never on pull_request, pull_request_target or issue_comment: this job scans contributor content,
+# so its OIDC token must carry the mirror ref, not the default branch.
+#
+# Status: first cut, not yet run live. Report-only by default; ERROR always fails. A persistent
+# no-override scan on mirrors departs from the suite's RAPID-only-on-mirrors rule; that needs
+# Pulse (Black Duck capacity) and ProdSec agreement before release.
+
+name: License scan (Pulse)
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label (an nv-gha-runners label).
+        type: string
+        required: false
+        default: linux-amd64-cpu4
+      nspect_id:
+        description: nSpect ID for the calling repository (NSPECT-XXXX-XXXX, uppercase).
+        type: string
+        required: true
+      program_version:
+        description: nSpect program version name the repository is registered under.
+        type: string
+        required: true
+      registered_branch:
+        description: Branch registered in nSpect; its approvals are reused, and it is the only non-mirror ref this runs on.
+        type: string
+        required: false
+        default: main
+      sbom_name:
+        description: SBOM name of the nSpect registration, passed to Pulse as --sbom-name. Empty for the default.
+        type: string
+        required: false
+        default: ''
+      scan_path:
+        description: Path to scan, relative to the repository root.
+        type: string
+        required: false
+        default: .
+      environment:
+        description: Charon and nSpect environment, prod (default) or stage.
+        type: string
+        required: false
+        default: prod
+      failure_policy:
+        description: >-
+          report-only (default): REVIEW_REQUIRED warns and the job passes.
+          fail-on-review-required: REVIEW_REQUIRED fails the job. ERROR always fails.
+        type: string
+        required: false
+        default: report-only
+      timeout_seconds:
+        description: Pulse scan timeout in seconds.
+        type: number
+        required: false
+        default: 1800
+    outputs:
+      verdict:
+        description: ALLOW, REVIEW_REQUIRED or ERROR.
+        value: ${{ jobs.license-scan.outputs.verdict }}
+      needs_review:
+        description: Number of packages that need OSRB review.
+        value: ${{ jobs.license-scan.outputs.needs_review }}
+      bundle_artifact:
+        description: Name of the uploaded findings bundle artifact.
+        value: ${{ jobs.license-scan.outputs.bundle_artifact }}
+
+permissions: {}
+
+jobs:
+  license-scan:
+    name: License scan (Pulse)
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write  # Vault (nvcr.io pull) and Charon (Pulse, nSpect)
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      verdict: ${{ steps.verdict.outputs.verdict || 'ERROR' }}
+      needs_review: ${{ steps.decision.outputs.needs_review }}
+      bundle_artifact: ${{ steps.contract.outputs.bundle_artifact }}
+    env:
+      SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-oss-cli@sha256:a965d92fa8462ade2117ba1019b1a192f764d919c338a2d6b2d6b1d9a5352823  # 0.5.3-charon.13
+      SCANNER_IMAGE_ALLOWED_REGISTRY: nvcr.io
+      # Fixed so a caller's variables cannot send the job's OIDC token through another proxy.
+      CHARON_PROXY_PROD: ext-nv-prd-apps.teleport.sh:443
+      CHARON_PROXY_STAGE: ext-nv-stg-apps.teleport.sh:443
+      CHARON_JOIN_TOKEN: charon-gha-runners
+      CHARON_APP_NAME: charon
+      CHARON_LOCAL_PORT: "8888"
+      CHARON_CLIENT_VERSION: ${{ vars.LICENSE_SCAN_TUNNEL_CLIENT_VERSION || 'auto' }}
+      HEAD_SHA: ${{ github.sha }}
+    steps:
+      - name: Validate scan contract
+        id: contract
+        env:
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          INPUT_PROGRAM_VERSION: ${{ inputs.program_version }}
+          INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
+          INPUT_SBOM_NAME: ${{ inputs.sbom_name }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_FAILURE_POLICY: ${{ inputs.failure_policy }}
+          INPUT_TIMEOUT: ${{ inputs.timeout_seconds }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" != push ]]; then
+            echo "::error::The license scan runs on push to a copy-pr-bot mirror or the registered branch, not on ${GITHUB_EVENT_NAME}."
+            exit 1
+          fi
+          if [[ ! "$INPUT_REGISTERED_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}$ ]] \
+            || [[ "$INPUT_REGISTERED_BRANCH" == *".."* || "$INPUT_REGISTERED_BRANCH" == pull-request/* ]]; then
+            echo "::error::registered_branch must be a branch registered in nSpect, never a copy-pr-bot pull-request/* mirror."
+            exit 1
+          fi
+          pr_number=""
+          if [[ "$GITHUB_REF" =~ ^refs/heads/pull-request/([1-9][0-9]{0,9})$ ]]; then
+            pr_number="${BASH_REMATCH[1]}"
+          elif [[ "$GITHUB_REF" != "refs/heads/${INPUT_REGISTERED_BRANCH}" ]]; then
+            echo "::error::The license scan runs only on refs/heads/pull-request/<N> or the registered branch, not ${GITHUB_REF}."
+            exit 1
+          fi
+          case "$INPUT_ENVIRONMENT" in
+            prod) proxy="$CHARON_PROXY_PROD" ;;
+            stage) proxy="$CHARON_PROXY_STAGE" ;;
+            *) echo "::error::environment must be prod or stage."; exit 1 ;;
+          esac
+          case "$INPUT_FAILURE_POLICY" in
+            report-only|fail-on-review-required) ;;
+            *) echo "::error::failure_policy must be report-only or fail-on-review-required."; exit 1 ;;
+          esac
+          if [[ ! "$INPUT_NSPECT_ID" =~ ^NSPECT-[A-Z0-9]{4}-[A-Z0-9]{4}$ ]]; then
+            echo "::error::nspect_id must be a valid nSpect ID (NSPECT-XXXX-XXXX, uppercase)."
+            exit 1
+          fi
+          if [[ ! "$INPUT_PROGRAM_VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9\ ._+-]{0,127}$ ]]; then
+            echo "::error::program_version must be the nSpect program version name: letters, digits, spaces, and . _ + - only."
+            exit 1
+          fi
+          # A leading '-' would be read as an option rather than as the value of --sbom-name.
+          if [[ -n "$INPUT_SBOM_NAME" && ! "$INPUT_SBOM_NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "::error::sbom_name must be letters, digits, and . _ - only, starting with a letter or digit."
+            exit 1
+          fi
+          if [[ ! "$INPUT_TIMEOUT" =~ ^[1-9][0-9]{1,4}$ ]] || (( INPUT_TIMEOUT < 60 || INPUT_TIMEOUT > 2400 )); then
+            echo "::error::timeout_seconds must be between 60 and 2400."
+            exit 1
+          fi
+          if [[ ! "$SCANNER_IMAGE_REF" =~ ^"$SCANNER_IMAGE_ALLOWED_REGISTRY"/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The scanner image must be an ${SCANNER_IMAGE_ALLOWED_REGISTRY} reference pinned by sha256 digest."
+            exit 1
+          fi
+          if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+            echo "::error::GitHub OIDC is unavailable. The caller must grant id-token: write."
+            exit 1
+          fi
+          work_dir="$RUNNER_TEMP/license-scan"
+          mkdir -p "$work_dir"
+          {
+            printf 'CHARON_PROXY_SERVER=%s\n' "$proxy"
+            # The shared decision code (also in osrb-review.yml) reads these names.
+            printf 'OSRB_REVIEW_DIR=%s\n' "$work_dir"
+            printf 'PR_NUMBER=%s\n' "$pr_number"
+          } >> "$GITHUB_ENV"
+          {
+            printf 'pr_number=%s\n' "$pr_number"
+            printf 'source_pointer=https://github.com/%s.git\n' "$GITHUB_REPOSITORY"
+            printf 'project=GHF-License-%s-%s\n' "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+            printf 'bundle_artifact=license-findings-%s-%s-%s\n' "${HEAD_SHA:0:12}" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Checkout scan source
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false  # don't leave GITHUB_TOKEN in .git for the scanned tree
+
+      - name: Validate scan path
+        id: source
+        env:
+          INPUT_SCAN_PATH: ${{ inputs.scan_path }}
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import os
+          root = os.path.realpath(os.environ["GITHUB_WORKSPACE"])
+          raw = os.environ["INPUT_SCAN_PATH"]
+          if not raw or raw.startswith(("/", "-")) or "\n" in raw:
+              raise SystemExit("::error::scan_path must be a relative path inside the repository.")
+          target = os.path.realpath(os.path.join(root, raw))
+          if target != root and not target.startswith(root + os.sep):
+              raise SystemExit("::error::scan_path resolves outside the repository.")
+          if not os.path.isdir(target):
+              raise SystemExit("::error::scan_path must be an existing directory.")
+          relative = os.path.relpath(target, root)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write("container_path=/workspace" + ("" if relative == "." else "/" + relative) + "\n")
+          PY
+
+      - name: Import nvcr.io credentials from Vault
+        uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b  # v3.4.0
+        with:
+          url: ${{ vars.NV_VAULT_URL }}
+          role: ${{ vars.NVCR_VAULT_ROLE }}
+          method: jwt
+          path: ${{ vars.NVCR_VAULT_JWT_PATH }}
+          jwtGithubAudience: https://token.actions.githubusercontent.com
+          namespace: ${{ vars.NVCR_VAULT_NAMESPACE }}
+          secrets: |
+            ${{ vars.NVCR_VAULT_SECRET_PATH }} username | NVCR_IO_USERNAME ;
+            ${{ vars.NVCR_VAULT_SECRET_PATH }} password | NVCR_IO_PASSWORD
+
+      - name: Log in to nvcr.io
+        uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0  # v4.4.0
+        with:
+          registry: nvcr.io
+          username: ${{ env.NVCR_IO_USERNAME }}
+          password: ${{ env.NVCR_IO_PASSWORD }}
+          logout: false
+
+      - name: Pull Pulse OSS scanner image
+        run: |
+          set -euo pipefail
+          if ! docker image inspect "$SCANNER_IMAGE_REF" >/dev/null 2>&1; then
+            docker pull "$SCANNER_IMAGE_REF" >/dev/null
+          fi
+          digest="${SCANNER_IMAGE_REF##*@}"
+          repo_digests="$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$SCANNER_IMAGE_REF")"
+          if ! grep -qxF "${SCANNER_IMAGE_REF%@*}@${digest}" <<< "$repo_digests"; then
+            echo "::error::The pulled scanner image does not carry the pinned digest ${digest}."
+            exit 1
+          fi
+
+      - name: Log out of nvcr.io
+        if: always()
+        run: docker logout nvcr.io >/dev/null 2>&1 || true
+
+      - name: Install Charon tunnel client
+        uses: teleport-actions/setup@b638ff596557cc3959eb6b5287d5e58e0c8ac6a6  # v1
+        with:
+          version: ${{ env.CHARON_CLIENT_VERSION }}
+          # Lets version: auto resolve the client version from the proxy.
+          proxy: ${{ env.CHARON_PROXY_SERVER }}
+
+      - name: Start Charon loopback tunnel
+        run: |
+          set -euo pipefail
+          umask 077
+          tbot_config="$(mktemp "${RUNNER_TEMP}/license-scan-tbot.XXXXXX.yaml")"
+          tbot_log="$(mktemp "${RUNNER_TEMP}/license-scan-tbot.XXXXXX.log")"
+          cat > "$tbot_config" <<EOF
+          version: v2
+          proxy_server: $CHARON_PROXY_SERVER
+          onboarding:
+            join_method: github
+            token: $CHARON_JOIN_TOKEN
+          storage:
+            type: memory
+          outputs: []
+          services:
+            - type: application-tunnel
+              app_name: $CHARON_APP_NAME
+              listen: tcp://127.0.0.1:$CHARON_LOCAL_PORT
+          EOF
+
+          tbot start -c "$tbot_config" > "$tbot_log" 2>&1 &
+          tbot_pid=$!
+          {
+            printf 'LICENSE_SCAN_TBOT_CONFIG=%s\n' "$tbot_config"
+            printf 'LICENSE_SCAN_TBOT_LOG=%s\n' "$tbot_log"
+            printf 'LICENSE_SCAN_TBOT_PID=%s\n' "$tbot_pid"
+          } >> "$GITHUB_ENV"
+
+          for _ in {1..30}; do
+            if curl --fail --silent --show-error \
+              "http://127.0.0.1:${CHARON_LOCAL_PORT}/ready" >/dev/null; then
+              exit 0
+            fi
+            if ! kill -0 "$tbot_pid" 2>/dev/null; then
+              echo "::error::The Charon tunnel exited before it became ready."
+              exit 1
+            fi
+            sleep 1
+          done
+          echo "::error::The Charon tunnel did not become ready within 30 seconds."
+          exit 1
+
+      - name: Pulse license scan
+        id: scan
+        env:
+          CONTAINER_SCAN_PATH: ${{ steps.source.outputs.container_path }}
+          PROJECT_NAME: ${{ steps.contract.outputs.project }}
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
+          INPUT_SBOM_NAME: ${{ inputs.sbom_name }}
+          INPUT_ENVIRONMENT: ${{ inputs.environment }}
+          INPUT_TIMEOUT: ${{ inputs.timeout_seconds }}
+        run: |
+          set -euo pipefail
+          umask 077
+          raw_log="$(mktemp "${RUNNER_TEMP}/license-scan-scanner.XXXXXX.log")"
+          container_name="license-scan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          scan_root="$(mktemp -d "${RUNNER_TEMP}/license-scan-src.XXXXXX")"
+          {
+            printf 'LICENSE_SCAN_CONTAINER=%s\n' "$container_name"
+            printf 'LICENSE_SCAN_ROOT=%s\n' "$scan_root"
+            printf 'LICENSE_SCAN_RAW_LOG=%s\n' "$raw_log"
+          } >> "$GITHUB_ENV"
+          # Detect writes metadata beside source files; give its unprivileged user a writable copy.
+          cp -a "$GITHUB_WORKSPACE/." "$scan_root/"
+          chmod -R a+rwX "$scan_root"
+
+          export PULSE_CHARON_URL="http://127.0.0.1:${CHARON_LOCAL_PORT}"
+          export PULSE_NSPECT_ID="$INPUT_NSPECT_ID"
+          export PULSE_REPO_URL="ssh://git@github.com/${GITHUB_REPOSITORY}.git"
+          export PULSE_REPO_BRANCH="$INPUT_REGISTERED_BRANCH"
+          command=(pulse --no-echo --no-color --timeout "$INPUT_TIMEOUT" --charon-url "$PULSE_CHARON_URL"
+                   --nspect-id "$PULSE_NSPECT_ID" --repo-url "$PULSE_REPO_URL" --repo-branch "$PULSE_REPO_BRANCH")
+          if [[ -n "$INPUT_SBOM_NAME" ]]; then
+            command+=(--sbom-name "$INPUT_SBOM_NAME")
+          fi
+          # --no-override: nothing is written to nSpect, and Pulse removes the temporary Black Duck
+          # project after the SBOM export. --no-build: no build tool runs on the scanned tree.
+          # Findings never set the exit code (--no-fail); the decision step classifies them.
+          command+=(scan --no-override --project "$PROJECT_NAME" --project-version "$HEAD_SHA"
+                    --no-fail --no-exclude-npm-dev-deps --sbom --no-build
+                    --vulnerability-report vulnerability-report.json)
+          if [[ "$INPUT_ENVIRONMENT" == stage ]]; then
+            command+=(--environment stage)
+          fi
+          command+=("$CONTAINER_SCAN_PATH")
+
+          # --network host is required: the scanner reaches Charon over the loopback tunnel. The
+          # tree is contributor-controlled, so the container gets no capabilities and can only
+          # write to the throwaway copy above.
+          docker create \
+            --name "$container_name" \
+            --network host \
+            --workdir /tmp \
+            --cap-drop=ALL \
+            --security-opt=no-new-privileges \
+            --env ACTIONS_ID_TOKEN_REQUEST_URL \
+            --env ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            --env CI=true \
+            --env GITHUB_ACTIONS=true \
+            --env PULSE_NSPECT_ID \
+            --env PULSE_REPO_URL \
+            --env PULSE_REPO_BRANCH \
+            --env PULSE_CHARON_URL \
+            --env DETECT_BLACKDUCK_SIGNATURE_SCANNER_SNIPPET_MATCHING=SNIPPET_MATCHING \
+            --env DETECT_FOLLOW_SYMLINKS=false \
+            --volume "$scan_root:/workspace:rw" \
+            "$SCANNER_IMAGE_REF" \
+            "${command[@]}" >/dev/null
+
+          set +e
+          docker start --attach "$container_name" > "$raw_log" 2>&1
+          scanner_status=$?
+          set -e
+          if docker cp "$container_name:/tmp/sbom.cdx.json" "$OSRB_REVIEW_DIR/sbom.cdx.json" >/dev/null 2>&1; then
+            sbom=copied
+          else
+            sbom=missing
+          fi
+          printf 'scanner_exit=%s\nsbom=%s\n' "$scanner_status" "$sbom" >> "$GITHUB_OUTPUT"
+          echo "Pulse exited ${scanner_status}; SBOM ${sbom}."
+
+      # The findings bundle (schema v1) shared with osrb-review.yml. A component without a usable
+      # name, version or license is a scanner gap, never a finding: gaps keep the verdict from ALLOW.
+      - name: Build the findings bundle
+        id: findings
+        if: steps.scan.outcome == 'success'
+        env:
+          SCANNER_EXIT: ${{ steps.scan.outputs.scanner_exit }}
+          SBOM_STATE: ${{ steps.scan.outputs.sbom }}
+          PR_FROM_REF: ${{ steps.contract.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B - <<'PY'
+          import json
+          import os
+          import re
+
+          WORK = os.environ["OSRB_REVIEW_DIR"]
+          TEXT = re.compile(r"[\x20-\x7e]{1,256}")
+          PURL = re.compile(r"pkg:[\x21-\x7e]{1,1020}")
+          NOT_A_LICENSE = {"UNKNOWN", "NOASSERTION", "NONE"}
+
+          def usable(value):
+              return isinstance(value, str) and TEXT.fullmatch(value) is not None and value.strip() != ""
+
+          status, packages, gaps = "NOT_COMPUTED", {}, set()
+          try:
+              if os.environ["SCANNER_EXIT"] != "0" or os.environ["SBOM_STATE"] != "copied":
+                  raise ValueError("the Pulse scan did not complete or produced no SBOM")
+              path = os.path.join(WORK, "sbom.cdx.json")
+              if os.path.getsize(path) > 32 * 1024 * 1024:
+                  raise ValueError("the SBOM is larger than 32 MiB")
+              with open(path, encoding="utf-8") as handle:
+                  bom = json.load(handle)
+              components = bom.get("components") if isinstance(bom, dict) else None
+              if bom.get("bomFormat") != "CycloneDX" or not isinstance(components, list):
+                  raise ValueError("the SBOM is not CycloneDX")
+              for component in components:
+                  if not isinstance(component, dict):
+                      gaps.add("malformed_component")
+                      continue
+                  evidence = component.get("evidence") if isinstance(component.get("evidence"), dict) else {}
+                  entries = []
+                  for source in (component.get("licenses", []), evidence.get("licenses", [])):
+                      if isinstance(source, list):
+                          entries.extend(source)
+                      else:
+                          gaps.add("unresolved_license_entry")
+                  licenses = set()
+                  for entry in entries:
+                      data = entry.get("license") if isinstance(entry, dict) else None
+                      value = entry.get("expression") if isinstance(entry, dict) else None
+                      if not value and isinstance(data, dict):
+                          value = data.get("id") or data.get("name")
+                      if not usable(value) or value.strip().upper() in NOT_A_LICENSE \
+                              or "licenseref" in value.lower():
+                          gaps.add("unresolved_license_entry")
+                      else:
+                          licenses.add(value.strip())
+                  name, version = component.get("name"), component.get("version")
+                  if not usable(name) or not usable(version) or not licenses:
+                      gaps.add("missing_package_identity_or_license")
+                      continue
+                  item = {"name": name.strip(), "version": version.strip(), "licenses": sorted(licenses)}
+                  purl = component.get("purl")
+                  if isinstance(purl, str) and PURL.fullmatch(purl):
+                      item["purl"] = purl
+                  # Black Duck can list a component more than once; keep a package URL from any copy.
+                  current = packages.setdefault((item["name"], item["version"], tuple(item["licenses"])), item)
+                  if "purl" in item and "purl" not in current:
+                      current["purl"] = item["purl"]
+              if len(packages) > 5000:
+                  raise ValueError("more than 5000 packages")
+              status = "COMPUTED"
+          except (OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+              print(f"::warning::No findings bundle: {error}.")
+
+          pr = os.environ["PR_FROM_REF"]
+          bundle = {
+              "schema_version": 1, "repository": os.environ["GITHUB_REPOSITORY"],
+              "pr": int(pr) if pr else None, "head_sha": os.environ["HEAD_SHA"],
+              "source": "pulse-sbom", "status": status,
+              "packages": list(packages.values()), "unresolved": sorted(gaps),
+              "provenance": {"workflow_ref": os.environ["GITHUB_WORKFLOW_REF"], "ref": os.environ["GITHUB_REF"],
+                             "run_id": int(os.environ["GITHUB_RUN_ID"]),
+                             "run_attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])},
+          }
+          with open(os.path.join(WORK, "findings.json"), "w", encoding="utf-8") as handle:
+              json.dump(bundle, handle, indent=2)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"status={status}\npackages={len(packages)}\ngaps={len(gaps)}\n")
+          print(f"Findings {status}: {len(packages)} package(s), {len(gaps)} kind(s) of scanner gap.")
+          PY
+
+      - name: Write the nSpect client
+        run: |
+          set -euo pipefail
+          umask 077
+          cat > "$OSRB_REVIEW_DIR/osrb_nspect.py" <<'PY'
+          """nSpect calls through the Charon loopback tunnel. Every call here is read only.
+
+          The OIDC token is requested for the Charon audience and kept in memory, never written out.
+          No proxy from the environment and no redirect is followed, so the token reaches only the
+          loopback tunnel. Response bodies stay in memory.
+          """
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          ORIGIN = "http://127.0.0.1:" + os.environ["CHARON_LOCAL_PORT"]
+          INVENTORY_ROUTE = "/nspect/pm/api/v1.0/public/repos/osrb"
+          CLASSIFICATION_ROUTE = "/nspect/api/v2/public/osrb/license-classifications"
+          LIMIT = 16 * 1024 * 1024
+          RETRY_STATUSES = (429, 502, 503, 504)
+          APPROVED = frozenset({"Approved", "Low Risk - Auto Approved"})
+          CLEAN_FLAGS = ("actionable", "missingLicense", "missingVersion", "missingNvbug", "missingDistributionMethod")
+
+
+          class NotFound(Exception):
+              """nSpect has no inventory for the selector."""
+
+
+          class AccessDenied(Exception):
+              """Charon or nSpect refused the call."""
+
+
+          class _NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  raise ValueError("redirect refused")
+
+
+          _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+          _TOKEN = {"value": None, "at": 0.0}
+
+
+          def bounded(value, pattern=r"[A-Za-z0-9 @/()+,:;._-]{1,200}"):
+              return value if isinstance(value, str) and re.fullmatch(pattern, value) else None
+
+
+          def _token():
+              # GitHub OIDC tokens are short-lived; ask again rather than reuse an old one.
+              if _TOKEN["value"] is None or time.monotonic() - _TOKEN["at"] > 120:
+                  url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"]
+                  parts = urllib.parse.urlsplit(url)
+                  if parts.scheme != "https" or not (parts.hostname or "").endswith(".actions.githubusercontent.com"):
+                      raise ValueError("unexpected OIDC provider")
+                  sep = "&" if parts.query else "?"
+                  req = urllib.request.Request(url + sep + "audience=charon.nvidia.com", headers={
+                      "Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+                  with _OPENER.open(req, timeout=30) as resp:
+                      value = json.loads(resp.read(65536)).get("value")
+                  if not isinstance(value, str) or not value:
+                      raise ValueError("OIDC token unavailable")
+                  _TOKEN.update(value=value, at=time.monotonic())
+              return _TOKEN["value"]
+
+
+          def _call(method, route, payload, log, label):
+              """One JSON call, retried twice on transient statuses; both routes only read."""
+              for attempt in range(1, 4):
+                  req = urllib.request.Request(ORIGIN + route, method=method, data=json.dumps(payload).encode(),
+                      headers={"X-Charon-GHA-Token": _token(), "Content-Type": "application/json"})
+                  try:
+                      with _OPENER.open(req, timeout=45) as resp:
+                          status, raw = resp.status, resp.read(LIMIT + 1)
+                  except urllib.error.HTTPError as error:
+                      log.append({"call": label, "status": error.code, "attempt": attempt})
+                      if error.code in RETRY_STATUSES and attempt < 3:
+                          time.sleep(2 ** attempt)
+                          continue
+                      if error.code in (401, 403):
+                          raise AccessDenied() from None
+                      if error.code == 404:
+                          raise NotFound() from None
+                      raise ValueError(f"nSpect answered HTTP {error.code} to {label}") from None
+                  log.append({"call": label, "status": status, "attempt": attempt})
+                  if len(raw) > LIMIT:
+                      raise ValueError("response too large")
+                  return json.loads(raw)
+              raise ValueError(f"{label} kept failing")
+
+
+          def read_inventory(selector, log):
+              """Every page of GET repos/osrb for the selector: package rows with OSRB guidance."""
+              rows, total = [], None
+              for page in range(1, 100):
+                  try:
+                      body = _call("GET", f"{INVENTORY_ROUTE}?page={page}&pageSize=100", selector, log,
+                                   f"repos/osrb page {page}")
+                  except NotFound:
+                      if page == 1:
+                          raise
+                      raise ValueError("inventory disappeared during pagination") from None
+                  if not isinstance(body, dict) or body.get("success") is not True:
+                      raise ValueError("unexpected response envelope")
+                  batch = (body.get("data") or {}).get("packages")
+                  if not isinstance(batch, list):
+                      raise ValueError("unexpected response envelope")
+                  if total is None:
+                      total = body.get("total")
+                  if type(total) is not int or total < 0 or body.get("total") != total:
+                      raise ValueError("unstable pagination")
+                  rows.extend(r for r in batch if isinstance(r, dict))
+                  if body.get("has_next") is False:
+                      if len(rows) != total:
+                          raise ValueError("incomplete pagination")
+                      return rows
+                  if body.get("has_next") is not True:
+                      raise ValueError("missing pagination state")
+              raise ValueError("inventory exceeds 99 pages")
+
+
+          def classify(licenses, log):
+              """nSpect's license classification: True when a license is permissive and not proprietary."""
+              result = {}
+              values = sorted(set(licenses))
+              for start in range(0, len(values), 200):
+                  batch = values[start:start + 200]
+                  body = _call("POST", CLASSIFICATION_ROUTE, {"licenses": batch}, log, "license-classifications")
+                  rows = body.get("data") if isinstance(body, dict) and body.get("success") is True else None
+                  if not isinstance(rows, list) or len(rows) != len(batch):
+                      raise ValueError("license classification does not match the request")
+                  for value, row in zip(batch, rows):
+                      if (not isinstance(row, dict) or row.get("license") != value
+                              or type(row.get("isPermissive")) is not bool
+                              or type(row.get("isProprietary")) is not bool):
+                          raise ValueError("license classification does not match the request")
+                      result[value] = row["isPermissive"] and not row["isProprietary"]
+              return result
+
+
+          def approved_package_licenses(rows):
+              """(name, license set) pairs nSpect already approves on a branch; the version is ignored.
+
+              A row counts only when its guidance is approved and every completeness flag is
+              explicitly false. Any other row for the same pair blocks reuse.
+              """
+              approved, blocked = set(), set()
+              for row in rows:
+                  name, values = row.get("name"), row.get("licenses")
+                  if (not isinstance(name, str) or not name.strip() or not isinstance(values, list) or not values
+                          or any(not isinstance(v, str) or not v.strip() for v in values)):
+                      continue
+                  key = (name.strip(), tuple(sorted({v.strip() for v in values})))
+                  clean = row.get("osrbGuidance") in APPROVED and all(row.get(flag) is False for flag in CLEAN_FLAGS)
+                  (approved if clean else blocked).add(key)
+              return approved - blocked
+          PY
+
+      - name: Decide which findings need OSRB review
+        id: decision
+        if: steps.findings.outputs.status == 'COMPUTED'
+        env:
+          INPUT_NSPECT_ID: ${{ inputs.nspect_id }}
+          INPUT_PROGRAM_VERSION: ${{ inputs.program_version }}
+          INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
+          SOURCE_POINTER: ${{ steps.contract.outputs.source_pointer }}
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I -B - <<'PY'
+          """Split the findings into low risk, already approved and needing OSRB review, read only.
+
+          Low risk comes from nSpect's license classification (permissive and not proprietary).
+          Already approved means the registered branch has a clean, approved row for the same
+          package and license set; the version is ignored because nSpect reuses approvals across
+          versions. The rest is written as a filtered CycloneDX SBOM and an OSRB request sheet.
+          """
+          import csv
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          import uuid
+
+          sys.path.insert(0, os.environ["OSRB_REVIEW_DIR"])
+          import osrb_nspect as nspect  # noqa: E402
+
+          WORK = os.environ["OSRB_REVIEW_DIR"]
+          HEAD = os.environ["HEAD_SHA"]
+          TEXT = re.compile(r"[\x20-\x7e]{1,256}")
+          PURL = re.compile(r"pkg:[\x21-\x7e]{1,1020}")
+          NOT_A_LICENSE = {"UNKNOWN", "NOASSERTION", "NONE"}
+          # The "Table of SW Components" columns of OSRB's NVBug spreadsheet template.
+          SHEET_COLUMNS = ["Package / Component Name", "Version", "License", "Link to Component's License",
+                           "Method of Distribution", "Usage Method with NV proprietary code", "Comments",
+                           "Location where component was downloaded from",
+                           "Link to internal IT Controlled Repository"]
+
+          def clean(value):
+              if not isinstance(value, str) or not TEXT.fullmatch(value) or not value.strip():
+                  raise ValueError("the findings contain an empty or unprintable value")
+              return value.strip()
+
+          def load_findings():
+              with open(os.path.join(WORK, "findings.json"), encoding="utf-8") as handle:
+                  data = json.load(handle)
+              if (not isinstance(data, dict) or data.get("schema_version") != 1 or data.get("status") != "COMPUTED"
+                      or data.get("repository") != os.environ["GITHUB_REPOSITORY"] or data.get("head_sha") != HEAD):
+                  raise ValueError("the findings are not for this pull request head")
+              items, gaps = data.get("packages"), data.get("unresolved")
+              if not isinstance(items, list) or len(items) > 5000 or not isinstance(gaps, list) or len(gaps) > 100:
+                  raise ValueError("the findings are malformed")
+              packages = {}
+              for item in items:
+                  values = item.get("licenses") if isinstance(item, dict) else None
+                  if not isinstance(values, list) or not 1 <= len(values) <= 20:
+                      raise ValueError("the findings are malformed")
+                  name, version = clean(item.get("name")), clean(item.get("version"))
+                  licenses = tuple(sorted({clean(v) for v in values}))
+                  if any(v.upper() in NOT_A_LICENSE or "licenseref" in v.lower() for v in licenses):
+                      raise ValueError("the findings carry an unresolved license; the scanner must report it as a gap")
+                  purl = item.get("purl")
+                  if purl is not None and (not isinstance(purl, str) or not PURL.fullmatch(purl)):
+                      raise ValueError("the findings carry an invalid package URL")
+                  packages[(name, version, licenses)] = {"name": name, "version": version,
+                                                         "licenses": licenses, "purl": purl}
+              return list(packages.values()), [g for g in (nspect.bounded(x) for x in gaps) if g]
+
+          def write_sbom(needs):
+              bom = {
+                  "bomFormat": "CycloneDX", "specVersion": "1.5", "version": 1,
+                  "serialNumber": f"urn:uuid:{uuid.uuid4()}",
+                  "metadata": {
+                      "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                      "component": {"type": "application", "bom-ref": "subject",
+                                    "name": os.environ["GITHUB_REPOSITORY"], "version": HEAD},
+                      "properties": [{"name": "ghf:osrb:pull-request", "value": os.environ["PR_NUMBER"]},
+                                     {"name": "ghf:osrb:content", "value": "packages that need OSRB review"}],
+                  },
+                  # License names are kept exactly as the scanner reported them.
+                  "components": [dict({"type": "library", "bom-ref": f"pkg-{index}", "name": p["name"],
+                                       "version": p["version"],
+                                       "licenses": [{"license": {"name": v}} for v in p["licenses"]]},
+                                      **({"purl": p["purl"]} if p["purl"] else {}))
+                                 for index, p in enumerate(needs, 1)],
+              }
+              with open(os.path.join(WORK, "osrb-review-sbom.cdx.json"), "w", encoding="utf-8") as handle:
+                  json.dump(bom, handle, indent=2)
+
+          def sheet_cell(value):
+              # Scanned names come from the pull request; keep spreadsheet apps from reading formulas.
+              return "'" + value if value[:1] in ("=", "+", "-", "@", "\t", "\r") else value
+
+          def write_sheet(needs):
+              with open(os.path.join(WORK, "osrb-review-request.csv"), "w", newline="", encoding="utf-8") as handle:
+                  writer = csv.writer(handle)
+                  writer.writerow(SHEET_COLUMNS)
+                  for p in needs:
+                      comment = f"Package URL: {p['purl']}" if p["purl"] else ""
+                      writer.writerow([sheet_cell(p["name"]), sheet_cell(p["version"]),
+                                       sheet_cell("; ".join(p["licenses"])), "", "", "",
+                                       sheet_cell(comment), "", ""])
+
+          decision = {"schema_version": 1, "head_sha": HEAD, "status": "ERROR", "http": []}
+          try:
+              packages, gaps = load_findings()
+              low = nspect.classify([v for p in packages for v in p["licenses"]], decision["http"]) if packages else {}
+              remaining = [p for p in packages if not all(low[v] for v in p["licenses"])]
+              approved = set()
+              if remaining:
+                  baseline = {"nspect_id": os.environ["INPUT_NSPECT_ID"],
+                              "programVersionName": os.environ["INPUT_PROGRAM_VERSION"],
+                              "sourcePointer": os.environ["SOURCE_POINTER"],
+                              "branch": os.environ["INPUT_REGISTERED_BRANCH"]}
+                  try:
+                      approved = nspect.approved_package_licenses(nspect.read_inventory(baseline, decision["http"]))
+                  except nspect.NotFound:
+                      approved = set()
+              needs = [p for p in remaining if (p["name"], p["licenses"]) not in approved]
+              decision.update(status="DECIDED", packages=len(packages), low_risk=len(packages) - len(remaining),
+                              already_approved=len(remaining) - len(needs), needs_review=len(needs),
+                              scanner_gaps=gaps,
+                              needs=[{"name": p["name"], "version": p["version"], "licenses": list(p["licenses"])}
+                                     for p in needs[:200]])
+              if needs:
+                  write_sbom(needs)
+                  write_sheet(needs)
+          except nspect.AccessDenied:
+              decision["status"] = "ACCESS_DENIED"
+          except Exception as error:
+              decision["failure"] = nspect.bounded(str(error)) or type(error).__name__
+
+          with open(os.path.join(WORK, "osrb-review-decision.json"), "w", encoding="utf-8") as handle:
+              json.dump(decision, handle, indent=2)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"status={decision['status']}\nneeds_review={decision.get('needs_review', '')}\n")
+          if decision["status"] == "DECIDED":
+              print(f"{decision['packages']} package(s): {decision['low_risk']} low risk, "
+                    f"{decision['already_approved']} already approved, {decision['needs_review']} need OSRB review.")
+          else:
+              print(f"License decision {decision['status']}: {decision.get('failure', 'access denied')}.")
+          PY
+
+      - name: Derive the verdict
+        id: verdict
+        if: always() && steps.contract.outcome == 'success'
+        env:
+          FINDINGS: ${{ steps.findings.outputs.status }}
+          DECISION: ${{ steps.decision.outputs.status }}
+        run: |
+          set -euo pipefail
+          verdict=ERROR
+          decision_file="$OSRB_REVIEW_DIR/osrb-review-decision.json"
+          if [[ "$FINDINGS" == COMPUTED && "$DECISION" == DECIDED && -f "$decision_file" ]]; then
+            needs=$(jq -r '.needs_review' "$decision_file")
+            gaps=$(jq -r '.scanner_gaps | length' "$decision_file")
+            if [[ "$needs" == 0 && "$gaps" == 0 ]]; then
+              verdict=ALLOW
+            else
+              verdict=REVIEW_REQUIRED
+            fi
+          fi
+          printf 'verdict=%s\n' "$verdict" >> "$GITHUB_OUTPUT"
+          echo "License verdict: ${verdict}."
+
+      - name: Upload the findings bundle
+        if: always() && steps.findings.outcome == 'success'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7.0.1
+        with:
+          name: ${{ steps.contract.outputs.bundle_artifact }}
+          path: |
+            ${{ env.OSRB_REVIEW_DIR }}/findings.json
+            ${{ env.OSRB_REVIEW_DIR }}/osrb-review-decision.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Write scan summary
+        if: always() && steps.contract.outcome == 'success'
+        env:
+          VERDICT: ${{ steps.verdict.outputs.verdict || 'ERROR' }}
+          FINDINGS: ${{ steps.findings.outputs.status || 'not computed' }}
+          PACKAGES: ${{ steps.findings.outputs.packages }}
+          NEEDS_REVIEW: ${{ steps.decision.outputs.needs_review }}
+          SCANNER_EXIT: ${{ steps.scan.outputs.scanner_exit || 'not run' }}
+          INPUT_FAILURE_POLICY: ${{ inputs.failure_policy }}
+        run: |
+          {
+            echo "## License scan (Pulse)"
+            echo
+            echo "| Check | Result |"
+            echo "| --- | --- |"
+            echo "| Verdict | ${VERDICT} |"
+            echo "| Failure policy | ${INPUT_FAILURE_POLICY} |"
+            echo "| Head | \`${HEAD_SHA}\` |"
+            echo "| Pulse exit | ${SCANNER_EXIT} |"
+            echo "| Findings | ${FINDINGS}${PACKAGES:+ (${PACKAGES} package(s))} |"
+            echo "| Need OSRB review | ${NEEDS_REVIEW:-n/a} |"
+            if [[ "$VERDICT" == REVIEW_REQUIRED ]]; then
+              echo
+              echo "Next step: a maintainer comments \`/osrb-review\` on the pull request."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Enforce the verdict
+        if: always() && steps.contract.outcome == 'success'
+        env:
+          VERDICT: ${{ steps.verdict.outputs.verdict || 'ERROR' }}
+          INPUT_FAILURE_POLICY: ${{ inputs.failure_policy }}
+        run: |
+          case "$VERDICT" in
+            ALLOW) echo "No new license needs OSRB review." ;;
+            REVIEW_REQUIRED)
+              if [[ "$INPUT_FAILURE_POLICY" == fail-on-review-required ]]; then
+                echo "::error::Packages need OSRB review. A maintainer can request it with /osrb-review."
+                exit 1
+              fi
+              echo "::warning::Packages need OSRB review (report-only). A maintainer can request it with /osrb-review." ;;
+            *) echo "::error::The license scan could not decide (scan, SBOM or nSpect failure)."; exit 1 ;;
+          esac
+
+      - name: Remove temporary scanner state
+        if: always()
+        run: |
+          if [[ -n "${LICENSE_SCAN_CONTAINER:-}" ]]; then
+            docker rm -f "$LICENSE_SCAN_CONTAINER" >/dev/null 2>&1 || true
+          fi
+          if [[ -n "${LICENSE_SCAN_TBOT_PID:-}" ]]; then
+            kill "$LICENSE_SCAN_TBOT_PID" 2>/dev/null || true
+            wait "$LICENSE_SCAN_TBOT_PID" 2>/dev/null || true
+          fi
+          if [[ -n "${LICENSE_SCAN_ROOT:-}" ]]; then
+            docker run --rm --network none --cap-drop=ALL --security-opt=no-new-privileges \
+              --volume "$LICENSE_SCAN_ROOT:/workspace" --entrypoint chmod \
+              "$SCANNER_IMAGE_REF" -R a+rwX /workspace >/dev/null 2>&1 || true
+            rm -rf "$LICENSE_SCAN_ROOT"
+          fi
+          rm -f "${LICENSE_SCAN_TBOT_CONFIG:-}" "${LICENSE_SCAN_TBOT_LOG:-}" "${LICENSE_SCAN_RAW_LOG:-}"
+          [[ -z "${OSRB_REVIEW_DIR:-}" ]] || rm -rf "$OSRB_REVIEW_DIR"
