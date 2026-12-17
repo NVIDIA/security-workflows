@@ -3774,6 +3774,31 @@ jobs:
                   self.wfile.write(raw)
 
               def do_GET(self):
+                  path = self.path.split("?", 1)[0]
+                  if path.startswith("/blob/"):
+                      CALLS.append(("BLOB", path, self.headers.get("Authorization")))
+                      raw = SCENARIO["gh"]["zip"]
+                      self.send_response(200)
+                      self.send_header("Content-Length", str(len(raw)))
+                      self.end_headers()
+                      return self.wfile.write(raw)
+                  if path.startswith("/gh/"):
+                      gh = SCENARIO.get("gh", {})
+                      CALLS.append(("GH", path, self.headers.get("Authorization")))
+                      if gh.get("code", 200) != 200:
+                          return self._send(gh["code"], {"message": "denied"})
+                      if path.endswith("/actions/runs"):
+                          return self._send(200, {"workflow_runs": gh.get("runs", [])})
+                      if path.endswith("/jobs"):
+                          return self._send(200, {"jobs": gh.get("jobs", [])})
+                      if path.endswith("/artifacts"):
+                          return self._send(200, {"artifacts": gh.get("artifacts", [])})
+                      if path.endswith("/zip"):
+                          self.send_response(302)
+                          self.send_header("Location", f"http://localhost:{PORT}/blob/{path.split('/')[-2]}")
+                          self.send_header("Content-Length", "0")
+                          return self.end_headers()
+                      return self._send(404, {})
                   body = self._body()
                   kind = "pr" if "sbomName" in body else "baseline"
                   CALLS.append(("GET", kind, body, self.headers.get("X-Charon-GHA-Token")))
@@ -3885,6 +3910,7 @@ jobs:
                          SBOM_NAME="ghf-pr-7", INPUT_MODE="dry-run", RUN_URL="https://example.invalid/run",
                          ACTIONS_ID_TOKEN_REQUEST_URL="https://oidc.example.invalid/token",
                          ACTIONS_ID_TOKEN_REQUEST_TOKEN="placeholder-not-a-real-token",
+                         GITHUB_API_URL=f"http://127.0.0.1:{PORT}/gh", GH_TOKEN="placeholder-not-a-real-token",
                          GITHUB_OUTPUT=os.path.join(work, "out-client"))
               result = run_bash(steps["Write the nSpect client"]["run"], env)
               assert result.returncode == 0, result.stderr
@@ -3916,8 +3942,10 @@ jobs:
               script = re.search(r"python3 -I - <<'PY'\n(.*?)\nPY\n",
                                  steps["Update the pull request's OSRB comment"]["run"], re.S).group(1)
               body = os.path.join(work, "comment.md")
+              findings_out = os.path.join(work, "out-findings")
+              reason = outputs(findings_out).get("reason", "") if os.path.exists(findings_out) else ""
               result = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True, env=dict(
-                  env, SUMMARY_FILE=os.path.join(work, "osrb-review-summary.json"),
+                  env, SUMMARY_FILE=os.path.join(work, "osrb-review-summary.json"), FINDINGS_REASON=reason,
                   DECISION_FILE=os.path.join(work, "osrb-review-decision.json"), BODY_FILE=body))
               assert result.returncode == 0, result.stderr
               return pathlib.Path(body).read_text()
@@ -4014,9 +4042,68 @@ jobs:
 
           work, env = setup("review")
           inventory(work, env)
-          check("review: with no findings source the comment says so",
+          check("findings: with no license scan for the head the comment says so",
                 outputs(os.path.join(work, "out-findings")).get("status") == "NOT_COMPUTED"
-                and "no findings source is connected yet" in render(work, env))
+                and "no license scan has run for this head" in render(work, env))
+
+          # --- Findings from the license scan's mirror run ------------------------------------
+          import io
+          import zipfile
+
+          def artifact_zip(bundle):
+              buffer = io.BytesIO()
+              with zipfile.ZipFile(buffer, "w") as archive:
+                  archive.writestr("findings.json", json.dumps(bundle))
+                  archive.writestr("osrb-review-decision.json", "{}")
+              return buffer.getvalue()
+
+          def gh_scenario(bundle, *, job="caller / License scan (Pulse)", code=200):
+              run = {"id": 555, "run_attempt": 1, "head_sha": HEAD, "head_branch": "pull-request/7", "event": "push",
+                     "created_at": "2026-12-17T00:00:00Z", "repository": {"full_name": REPO},
+                     "head_repository": {"full_name": REPO}}
+              fork = dict(run, id=999, created_at="2026-12-18T00:00:00Z",
+                          head_repository={"full_name": "someone/fork"})
+              return {"code": code, "runs": [fork, run], "jobs": [{"name": job}],
+                      "artifacts": [{"id": 77, "name": f"license-findings-{HEAD[:12]}-555-1", "expired": False}],
+                      "zip": artifact_zip(bundle)}
+
+          good = {"schema_version": 1, "repository": REPO, "pr": 7, "head_sha": HEAD, "source": "pulse-sbom",
+                  "status": "COMPUTED", "unresolved": [],
+                  "packages": [{"name": "gplthing", "version": "1.0", "licenses": ["GPL-3.0-only"]}],
+                  "provenance": {"run_id": 555, "run_attempt": 1, "ref": "refs/heads/pull-request/7"}}
+          SCENARIO.update(gh=gh_scenario(good), classify={"table": {"GPL-3.0-only": (False, False)}},
+                          baseline=(404, []))
+          CALLS.clear()
+          work, env = setup("review")
+          out = outputs(os.path.join(work, "out-findings"))
+          check("findings: the mirror run's bundle is accepted; the fork run is skipped",
+                out.get("status") == "COMPUTED" and out.get("source_run") == "555", out)
+          check("findings: the token does not follow the download redirect to storage",
+                any(c[0] == "BLOB" and c[2] is None for c in CALLS)
+                and all(c[2] == "Bearer placeholder-not-a-real-token" for c in CALLS if c[0] == "GH"), CALLS)
+          inventory(work, env)
+          dec = json.loads(pathlib.Path(work, "findings.json").read_text())
+          check("findings: the accepted bundle feeds the decision", dec["packages"][0]["name"] == "gplthing")
+          dec_out = run_bash(steps["Decide which findings need OSRB review"]["run"],
+                             dict(env, GITHUB_OUTPUT=os.path.join(work, "out-decision")))
+          check("findings: end to end, the package needs OSRB review",
+                outputs(os.path.join(work, "out-decision")) == {"status": "DECIDED", "needs_review": "1"},
+                dec_out.stdout + dec_out.stderr)
+
+          SCENARIO["gh"] = gh_scenario(dict(good, head_sha="b" * 40))
+          work, env = setup("review")
+          out = outputs(os.path.join(work, "out-findings"))
+          check("findings: a bundle for another head is rejected",
+                out.get("status") == "NOT_COMPUTED" and "rejected" in out.get("reason", ""), out)
+          SCENARIO["gh"] = gh_scenario(good, job="caller / Something else")
+          work, env = setup("review")
+          check("findings: a run without the license scan job is ignored",
+                outputs(os.path.join(work, "out-findings")).get("status") == "NOT_COMPUTED")
+          SCENARIO["gh"] = gh_scenario(good, code=403)
+          work, env = setup("review")
+          out = outputs(os.path.join(work, "out-findings"))
+          check("findings: without actions: read the reason says so",
+                out.get("status") == "NOT_COMPUTED" and "actions: read" in out.get("reason", ""), out)
 
           failed = results.count(False)
           print(f"{len(results) - failed}/{len(results)} OSRB review contract checks passed")

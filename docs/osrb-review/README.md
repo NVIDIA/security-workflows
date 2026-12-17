@@ -14,11 +14,11 @@ moved on since. Edited comments are ignored.
 
 > **Release status: dry run.** In this release both commands are authorized, resolve the live pull
 > request, and read the pull request's nSpect inventory through Charon. `/osrb-status` reports the
-> OSRB guidance of whatever the inventory holds. Given license findings for the head, `/osrb-review`
-> decides which packages need OSRB review and uploads a filtered SBOM and an OSRB request sheet as
-> run artifacts. **No findings source is connected yet**, so it currently reports "not computed".
-> Nothing is written to nSpect. Requesting the review (SBOM upload, OSRB request, association)
-> arrives in a later release.
+> OSRB guidance of whatever the inventory holds. `/osrb-review` takes the license findings for the
+> head from the license scan's run on the pull request's copy-pr-bot mirror (`license-scan-pulse.yml`),
+> decides which packages need OSRB review, and uploads a filtered SBOM and an OSRB request sheet as
+> run artifacts. Nothing is written to nSpect. Requesting the review (SBOM upload, OSRB request,
+> association) arrives in a later release.
 
 ## How it works
 
@@ -40,10 +40,27 @@ moved on since. Edited comments are ignored.
 Each pull request gets its own named nSpect inventory, `ghf-pr-<number>`, under the repository's
 registered branch. Later releases upload review SBOMs into it.
 
+### Where the findings come from
+
+The input is the findings bundle for the head: package name, version, license set, optional package
+URL and scanner gaps. The license scan writes it on the pull request's `pull-request/<N>` mirror.
+`/osrb-review` never scans in its own job, because that job's OIDC token carries the default branch.
+
+A bundle is accepted only when all of these hold:
+- It comes from a completed `push` run of this repository on `refs/heads/pull-request/<N>`, at the
+  pull request's current head.
+- That run has the `License scan (Pulse)` job and the exactly named artifact
+  `license-findings-<head12>-<run>-<attempt>`.
+- Its contents name the same repository, pull request, head, run and ref.
+
+The download never forwards the token to the storage redirect.
+
+A bundle is as trustworthy as the maintainer review that let the mirror run (copy-pr-bot
+`/ok to test`). If no bundle exists, the comment says so: run the license scan, then comment again.
+
 ### How `/osrb-review` decides what needs review
 
-The input is the findings for the head: package name, version, license set and optional package
-URL. Scanner gaps, such as a package with no usable license, are reported separately.
+Scanner gaps, such as a package with no usable license, are reported separately from findings.
 
 1. **Low risk.** nSpect classifies every license
    (`POST /nspect/api/v2/public/osrb/license-classifications`). A package whose licenses are all
@@ -84,6 +101,7 @@ jobs:
        startsWith(github.event.comment.body, '/osrb-status'))
     permissions:
       contents: read
+      actions: read         # the license scan's findings for the head
       id-token: write       # Charon (OIDC)
       issues: write         # reaction and the pull request's OSRB comment
       pull-requests: write
@@ -141,6 +159,6 @@ OSRB bug status in nSpect refreshes nightly, so a recent approval can take up to
 | Milestone | Scope |
 | --- | --- |
 | M1 | Listener contract, authorization, live pull-request context, read-only inventory, one comment, `/osrb-status` |
-| M2a (this release) | Read-only decision: license classification, reuse of the registered branch's approvals, filtered SBOM and OSRB request sheet as artifacts |
-| M2b | Findings source for the head; `/osrb-review` writes in Stage: filtered SBOM upload to `ghf-pr-<number>`, lookup before create, one OSRB request, association, readback, `license/osrb` commit status |
+| M2a (this release) | Read-only decision: license classification, reuse of the registered branch's approvals, filtered SBOM and OSRB request sheet as artifacts; findings from the license scan's mirror run, with provenance checks |
+| M2b | `/osrb-review` writes in Stage: filtered SBOM upload into a per-PR review inventory, lookup before create, one OSRB request, association, readback, `license/osrb` commit status |
 | M3 | Reconciliation of uncertain writes, contract tests, `/osrb-status` commit status, production pilot |

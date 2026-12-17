@@ -12,13 +12,14 @@
 #
 # This release runs in mode dry-run. Commands are parsed and authorized, the live pull
 # request is resolved, and both commands read the pull request's nSpect inventory through
-# Charon and report it in one pull-request comment. Given license findings for the head,
-# /osrb-review also sorts them into low risk, already approved and needing OSRB review, and
-# uploads a filtered SBOM and an OSRB request sheet. No findings source is connected yet,
-# and nothing is written to nSpect.
+# Charon and report it in one pull-request comment. /osrb-review takes the license findings
+# for the head from license-scan-pulse.yml's run on the pull request's copy-pr-bot mirror,
+# sorts them into low risk, already approved and needing OSRB review, and uploads a filtered
+# SBOM and an OSRB request sheet. Nothing is written to nSpect.
 #
-# Prerequisites for the calling repository: an nv-gha-runners grant, and a Charon grant on
-# the default-branch ref for GET /nspect/pm/api/v1.0/public/repos/osrb and
+# Prerequisites for the calling repository: an nv-gha-runners grant; the listener grants
+# actions: read; and a Charon grant on the default-branch ref for
+# GET /nspect/pm/api/v1.0/public/repos/osrb and
 # POST /nspect/api/v2/public/osrb/license-classifications.
 
 name: OSRB Review (pull-request commands)
@@ -244,6 +245,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      actions: read         # the license scan's findings bundle for the head
       id-token: write       # OIDC for the Teleport tunnel and Charon
       issues: write         # the pull request's OSRB comment (issue-comments API)
       pull-requests: write
@@ -501,20 +503,109 @@ jobs:
               return approved - blocked
           PY
 
-      # The findings interface: the package and license combinations a scanner found for
-      # HEAD_SHA. Until a findings source is connected the status stays NOT_COMPUTED and the
-      # decision step does not run.
+      # The findings come from license-scan-pulse.yml's run on the pull request's copy-pr-bot
+      # mirror, never from a scan in this job: this job's OIDC token carries the default branch.
+      # A bundle is accepted only from a completed push run of this repository on
+      # refs/heads/pull-request/<N> at HEAD_SHA, with the license scan job and its exactly named
+      # artifact; it is as trustworthy as the maintainer review that let the mirror run.
       - name: Prepare license findings
         id: findings
         if: env.COMMAND == 'review'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           umask 077
-          jq -n --arg head "$HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" --argjson pr "$PR_NUMBER" \
-            '{schema_version: 1, repository: $repo, pr: $pr, head_sha: $head,
-              source: "not-connected", status: "NOT_COMPUTED", packages: [], unresolved: []}' \
-            > "$OSRB_REVIEW_DIR/findings.json"
-          echo "status=NOT_COMPUTED" >> "$GITHUB_OUTPUT"
+          python3 -I -B - <<'PY'
+          import io
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+          import zipfile
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+          REPO, HEAD, PR = os.environ["GITHUB_REPOSITORY"], os.environ["HEAD_SHA"], int(os.environ["PR_NUMBER"])
+          WORK = os.environ["OSRB_REVIEW_DIR"]
+          JOB_NAME = "License scan (Pulse)"
+
+          class SameHostRedirect(urllib.request.HTTPRedirectHandler):
+              # Artifact downloads redirect to blob storage; the token must not follow them there.
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  new = super().redirect_request(req, fp, code, msg, headers, newurl)
+                  if new is not None and urllib.parse.urlsplit(newurl).netloc != urllib.parse.urlsplit(req.full_url).netloc:
+                      new.remove_header("Authorization")
+                  return new
+
+          OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), SameHostRedirect())
+
+          def get(path, limit=8 * 1024 * 1024):
+              req = urllib.request.Request(API + path, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json",
+                  "X-GitHub-Api-Version": "2022-11-28"})
+              with OPENER.open(req, timeout=60) as resp:
+                  raw = resp.read(limit + 1)
+              if len(raw) > limit:
+                  raise ValueError("response too large")
+              return raw
+
+          def find_bundle():
+              query = urllib.parse.urlencode({"head_sha": HEAD, "branch": f"pull-request/{PR}", "event": "push",
+                                              "status": "completed", "per_page": 50})
+              runs = json.loads(get(f"/repos/{REPO}/actions/runs?{query}")).get("workflow_runs") or []
+              for run in sorted(runs, key=lambda r: r.get("created_at") or "", reverse=True):
+                  if (run.get("head_sha") != HEAD or run.get("head_branch") != f"pull-request/{PR}"
+                          or run.get("event") != "push" or (run.get("repository") or {}).get("full_name") != REPO
+                          or (run.get("head_repository") or {}).get("full_name") != REPO):
+                      continue
+                  run_id, attempt = run["id"], run.get("run_attempt", 1)
+                  jobs = json.loads(get(f"/repos/{REPO}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100"))
+                  if not any(j.get("name") == JOB_NAME or str(j.get("name", "")).endswith(" / " + JOB_NAME)
+                             for j in jobs.get("jobs") or []):
+                      continue
+                  wanted = f"license-findings-{HEAD[:12]}-{run_id}-{attempt}"
+                  artifacts = json.loads(get(f"/repos/{REPO}/actions/runs/{run_id}/artifacts?per_page=100"))
+                  artifact = next((a for a in artifacts.get("artifacts") or []
+                                   if a.get("name") == wanted and not a.get("expired")), None)
+                  if artifact is None:
+                      continue
+                  archive = zipfile.ZipFile(io.BytesIO(get(f"/repos/{REPO}/actions/artifacts/{artifact['id']}/zip")))
+                  info = archive.getinfo("findings.json")
+                  if info.file_size > 16 * 1024 * 1024:
+                      raise ValueError("findings.json is too large")
+                  bundle = json.loads(archive.read(info))
+                  provenance = bundle.get("provenance") or {}
+                  if (bundle.get("schema_version") != 1 or bundle.get("status") != "COMPUTED"
+                          or bundle.get("repository") != REPO or bundle.get("head_sha") != HEAD or bundle.get("pr") != PR
+                          or provenance.get("run_id") != run_id or provenance.get("run_attempt") != attempt
+                          or provenance.get("ref") != f"refs/heads/pull-request/{PR}"):
+                      raise ValueError("the license scan's findings do not match this pull request head")
+                  return bundle, run_id
+              return None, None
+
+          status, reason, source_run = "NOT_COMPUTED", "", ""
+          try:
+              bundle, run_id = find_bundle()
+              if bundle is None:
+                  reason = "no license scan has run for this head on its pull-request mirror"
+              else:
+                  with open(os.path.join(WORK, "findings.json"), "w", encoding="utf-8") as handle:
+                      json.dump(bundle, handle)
+                  status, source_run = "COMPUTED", str(run_id)
+          except urllib.error.HTTPError as error:
+              reason = ("the license scan's findings could not be read: the caller must grant actions: read"
+                        if error.code in (401, 403, 404) else f"GitHub answered HTTP {error.code}")
+          except (ValueError, KeyError, zipfile.BadZipFile, json.JSONDecodeError) as error:
+              reason = f"the license scan's findings were rejected: {error}"
+          if status != "COMPUTED":
+              with open(os.path.join(WORK, "findings.json"), "w", encoding="utf-8") as handle:
+                  json.dump({"schema_version": 1, "repository": REPO, "pr": PR, "head_sha": HEAD,
+                             "source": "none", "status": status, "packages": [], "unresolved": []}, handle)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"status={status}\nreason={reason}\nsource_run={source_run}\n")
+          print(f"Findings {status}" + (f" from run {source_run}." if source_run else f": {reason}."))
+          PY
 
       - name: Install Charon tunnel client
         uses: teleport-actions/setup@b638ff596557cc3959eb6b5287d5e58e0c8ac6a6  # v1
@@ -811,6 +902,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           INPUT_REGISTERED_BRANCH: ${{ inputs.registered_branch }}
           INPUT_MODE: ${{ inputs.mode }}
+          FINDINGS_REASON: ${{ steps.findings.outputs.reason }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -861,9 +953,11 @@ jobs:
                    "| | |", "| --- | --- |",
                    f"| nSpect inventory | `{summary['sbom_name']}` on `{os.environ['INPUT_REGISTERED_BRANCH']}`: {inventory} |"]
           if command == "review" and decision is None:
-              lines += ["| License findings | not computed: no findings source is connected yet |", "",
-                        "This was a dry run: no license findings were computed and nothing was written "
-                        "to nSpect. Requesting OSRB review from a pull request arrives in a later release."]
+              reason = os.environ.get("FINDINGS_REASON") or "not available"
+              lines += [f"| License findings | not available: {reason} |", "",
+                        "Run the license scan for this head first (the security suite on the pull "
+                        "request's copy-pr-bot mirror), then comment `/osrb-review` again. This was a dry "
+                        "run: nothing was written to nSpect."]
           elif command == "review" and decision["status"] != "DECIDED":
               reason = "Charon refused the request" if decision["status"] == "ACCESS_DENIED" \
                   else decision.get("failure") or "nSpect error"
