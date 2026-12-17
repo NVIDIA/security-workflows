@@ -25,7 +25,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Malware image scan — **the recursive digest route is a prerequisite.** Registry-qualified references need `GET /api/v2/digest/**` on PCSF; a tenant with the single-segment grant is refused, and the scan fails as `access-denied`.
 - Malware image scan — **a private image must grant the service pull access.** The service pulls as its `svcsectool` account; an image that account cannot pull fails the scan. Public images need nothing.
 - Malware file scan — **runner egress to S3 is proven on the CPU pool only.** The upload ran from an nv-gha-runners CPU runner, which runs on AWS; the on-premises GPU pools are not yet exercised.
-- Malware OCI artifact scan — **the artifact-scan routes are a prerequisite, and this repository's grant is pending.** A tenant must grant `POST /v1/artifacts/validate` on PVS and `POST /v1/artifact/scan` on the Pulse Malware Service, both write routes that need an approved exception; without them the scan fails as `access-denied`, as this repository's live lanes do until its grant lands.
 - Malware OCI artifact scan — **a private artifact must grant Pulse pull access**, as for the image scan. Public artifacts need nothing.
 - Malware OCI artifact scan — **detection is not proven live.** The live lanes return CLEAN for public artifacts; no known-malicious OCI artifact is published to scan, so the MALICIOUS path is covered by the contract tests only.
 
