@@ -15,6 +15,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Malware file, image, and OCI artifact scans — **access refusals are named.** A 401 or 403 from Charon or a Pulse service fails the scan as `access-denied` rather than as a scan error, and the error names the calling repository's Charon tenant and the routes the scan needs. The error annotation carries the cause the scanner prints below its summary line.
 - CI — contract tests for the three workflows (file staging, the file binding, the exit-code and report pairing, multi-platform verdicts, the OCI reference grammar and digest binding, access refusals, and the self-test switch), a check that the four malware engines' scanner pin, Vault, registry, tunnel, and cleanup steps and Charon settings stay identical, and live lanes gated on `ENABLE_PULSE_INTEGRATION`: a CLEAN file and a generated EICAR test file for the file scan, a public image for the image scan, and a public Helm chart and one platform of a public binary index, each pinned by digest, for the OCI artifact scan.
 - Third-party notices — `actions/download-artifact`, pinned by SHA.
+- Container scan reusable workflow — [`.github/workflows/container-scan-pulse.yml`](.github/workflows/container-scan-pulse.yml). Scans a container image with the Pulse Container Scanner (`pulse-container-scanner-cli` `v6.5.12`, pinned by digest) for OSS vulnerabilities, licenses and ProdSec's global content checks, and produces an SBOM. One job runs per platform; the `pulse-container` job combines them. ProdSec's release policy is embedded, pinned by SHA-256 and cannot be overridden. `failure_policy` is `strict` (default) or `report-vulnerabilities`; content-check failures and incomplete scans block under both. `image_ref` takes a tag. Only `push` and `workflow_dispatch` are accepted. Reports are uploaded only on request, and the uploaded policy evaluations omit the embedded policy bundles. Outputs: `scan_result`, `results`, `scanned_digests`, `platform_count`, `scanner_image_digest`. Not part of the security suite.
+- CI — container scan contract tests, and live lanes on `main`, gated on `ENABLE_PULSE_INTEGRATION` and `ENABLE_CONTAINER_SCAN_INTEGRATION`: a clean two-platform image and an end-of-life image that must fail the policy.
 
 ### Changed
 
@@ -27,6 +29,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Malware file scan — **runner egress to S3 is proven on the CPU pool only.** The upload ran from an nv-gha-runners CPU runner, which runs on AWS; the on-premises GPU pools are not yet exercised.
 - Malware OCI artifact scan — **a private artifact must grant Pulse pull access**, as for the image scan. Public artifacts need nothing.
 - Malware OCI artifact scan — **detection is not proven live.** The live lanes return CLEAN for public artifacts; no known-malicious OCI artifact is published to scan, so the MALICIOUS path is covered by the contract tests only.
+- Container scan — **Charon grant required.** Callers need the `pulse-anchore` routes on their own tenant, a Tier C write exception for the nine import and policy-upload routes; limit them to the refs that publish images. This repository's grant covers `refs/heads/main`, so its live lanes run on `main` only.
+- Container scan — **fewer suppressions than GitLab pipelines.** Charon mode does not apply Exception Tracker digest VEX, VEXStream's in-triage VEX, or approved-parent VEX, so an image can fail here and pass in a GitLab pipeline, nSpect or LaunchAPI. There is no waiver path in this mode yet.
+- Container scan — **Anchore reuses existing analyses.** A digest Anchore already holds is not rebuilt, and the CLI cannot force a rebuild. The Anchore account is shared with NGC Catalog and nSpect scans; ProdSec's decision on SBOM imports from GitHub is pending.
+- Container scan — **the runner pulls every layer.** Size the runner's disk for the image.
+- Container scan — **tags only.** `pulse-cli` `6.5.12` imports an image Anchore has not analysed only by tag, and its `skopeo` refuses a reference that combines a tag and a digest. Promote the digests in `scanned_digests`.
+- Container scan — **the scanner passes the release policy when Anchore could not evaluate it.** The workflow blocks such scans as `evaluation-error`.
 
 ## [0.7.0] - 2026-12-07
 

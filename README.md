@@ -50,6 +50,8 @@ Identifies known vulnerabilities (CVEs) and risky packages in third-party depend
 
 The CI surface is `vuln-scan-pulse-oss`, which runs NVIDIA's Pulse OSS scanner on `nv-gha-runners` and reports to the nSpect vulnerability backend, so findings become records of account rather than only CI output. The scanner image is pinned by digest inside the workflow and reaches nSpect over a loopback tunnel; GitHub OIDC is the only identity presented. It is a post-merge and scheduled gate today — pull-request coverage depends on a platform-side change described in the [workflow catalogue](.github/workflows/README.md#vulnerability-scan-sca--vuln-scan-pulse-ossyml), which also covers the interface and the `report-only` → `fail-on-vulnerability` rollout.
 
+For a built container image, [`container-scan-pulse`](.github/workflows/README.md#container-scan--container-scan-pulseyml) runs the Pulse Container Scanner on each platform and gates on ProdSec's release policy, which is pinned in the workflow. It runs after the job that pushes the image, outside the security suite, and returns the platform digests it covered.
+
 ### Malware scanning
 
 Inspects committed and incoming files for malicious binaries, packers, droppers, and known indicators of compromise. Targeted at repositories that ingest binaries, models, or other non-source artifacts.
