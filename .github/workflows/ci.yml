@@ -4572,3 +4572,53 @@ jobs:
           print(f"{len(results) - failed}/{len(results)} license scan contract checks passed")
           sys.exit(1 if failed else 0)
           PY
+
+  # ============================================================================
+  # License scan (Pulse) — live self-test, opt-in.
+  #
+  # Scans a first-party fixture against this repository's own nSpect registration (production
+  # Charon), with the redacted scanner log printed. The fixture has no third-party packages, so the
+  # decision needs no nSpect call: this repository is not in Charon's nvidia enterprise grant, which
+  # carries the license classification and approval reads. Opt-in until Pulse agrees to full
+  # no-override scans on pull-request mirrors.
+  # ============================================================================
+  license-scan-pulse-selftest:
+    name: License scan (Pulse) — first-party self-test
+    # The license scan runs only on push (to main or a pull-request mirror), never on dispatch.
+    if: ${{ github.event_name == 'push' && vars.ENABLE_PULSE_INTEGRATION == 'true' && vars.ENABLE_LICENSE_SCAN_SELFTEST == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/license-scan-pulse.yml
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      program_version: ${{ vars.NSPECT_PROGRAM_VERSION || 'v1.0.0' }}
+      registered_branch: main
+      scan_path: .github/license-scan-fixtures/first-party
+      failure_policy: report-only
+      show_console: true
+
+  license-scan-selftest-assert:
+    name: License scan — assert the self-test allowed the first-party fixture
+    needs: license-scan-pulse-selftest
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require ALLOW, nothing to review, and a findings bundle
+        env:
+          VERDICT: ${{ needs.license-scan-pulse-selftest.outputs.verdict }}
+          NEEDS_REVIEW: ${{ needs.license-scan-pulse-selftest.outputs.needs_review }}
+          BUNDLE: ${{ needs.license-scan-pulse-selftest.outputs.bundle_artifact }}
+        run: |
+          set -euo pipefail
+          failures=0
+          if [ "$VERDICT" != ALLOW ] || [ "$NEEDS_REVIEW" != 0 ]; then
+            echo "::error::Expected ALLOW with nothing to review for the first-party fixture; got '${VERDICT}', '${NEEDS_REVIEW}'."
+            failures=$((failures + 1))
+          fi
+          if ! [[ "$BUNDLE" =~ ^license-findings-[0-9a-f]{12}-[0-9]+-[0-9]+$ ]]; then
+            echo "::error::The findings bundle name did not reach the caller (got '${BUNDLE}')."
+            failures=$((failures + 1))
+          fi
+          [ "$failures" -eq 0 ] || exit 1
+          echo "::notice::License scan proven live: ALLOW for the first-party fixture (bundle ${BUNDLE})."
