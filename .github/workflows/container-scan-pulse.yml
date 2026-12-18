@@ -63,8 +63,8 @@ on:
         default: ''
       upload_report:
         description: >-
-          Upload the scan reports (vulnerabilities, licenses, SBOM, policy evaluations), nSpect ID
-          redacted, as a 3-day artifact per platform.
+          Upload the scan reports (vulnerabilities, licenses, SBOM, policy evaluation results without
+          the embedded policy bundles), nSpect ID redacted, as a 3-day artifact per platform.
         type: boolean
         required: false
         default: false
@@ -940,6 +940,19 @@ jobs:
               print(f"::{stop_token}::")
               print("::endgroup::")
 
+          # The evaluations embed the policy bundles they applied, which carry internal ProdSec
+          # content; only the results are published. An unparsable evaluation is left out.
+          def without_policy_bundles(text):
+              try:
+                  document = json.loads(text)
+              except ValueError:
+                  return None
+              evaluations = document.get("evaluations") if isinstance(document, dict) else None
+              for evaluation in evaluations if isinstance(evaluations, list) else ():
+                  if isinstance(evaluation, dict) and isinstance(evaluation.get("details"), dict):
+                      evaluation["details"].pop("policy", None)
+              return json.dumps(document, indent=2)
+
           # Written only on request, with the nSpect ID redacted; withheld if credential-shaped content
           # remains.
           report_ready = False
@@ -954,6 +967,10 @@ jobs:
                   path = output_dir / name
                   if path.is_file() and not path.is_symlink():
                       text = path.read_text(encoding="utf-8", errors="replace")
+                      if name.endswith("policy_evaluation.json"):
+                          text = without_policy_bundles(text)
+                          if text is None:
+                              continue
                       texts[name] = text.replace(nspect_id, "[REDACTED]") if nspect_id else text
               if any(pattern.search(text) for text in texts.values() for pattern in residual_patterns):
                   print("::warning::A scan report carries credential-shaped content, so the reports are withheld from the artifact. The result is unaffected.")

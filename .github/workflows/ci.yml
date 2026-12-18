@@ -4868,6 +4868,13 @@ jobs:
               return dict(evaluation("fail" if severity == "error" else status, severity),
                           pulse_eval_status=status)
 
+          def bundled(status):
+              document = evaluation(status)
+              document["evaluations"][0]["details"].update(
+                  policy={"id": "internal-bundle", "description": "internal-policy-marker"},
+                  findings=[{"trigger_id": "finding-kept"}])
+              return document
+
           passing = {"vulns.json": vulns(), "policy_evaluation.json": {"pulse_eval_status": "pass"},
                      "global_policy_evaluation.json": evaluation("pass")}
           policy_failed = {"vulns.json": vulns(9), "policy_evaluation.json": {"pulse_eval_status": "fail"},
@@ -4895,6 +4902,10 @@ jobs:
               "evaluation-warning-passes": (0, dict(passing, **{
                                                 "global_policy_evaluation.json": evaluation("pass", "warn")}),
                                             "Scan completed!\n", "success", "none", "false"),
+              "reports-without-policy-bundles": (1, dict(policy_failed, **{
+                                                     "policy_evaluation.json": dict(bundled("fail"), pulse_eval_status="fail"),
+                                                     "global_policy_evaluation.json": bundled("pass")}),
+                                                 policy_msg, "policy-failure", "none", "false"),
               "exit-1-without-message": (1, policy_failed, "Error: something else\n",
                                          "infrastructure-failure", "scanner-error", "false"),
               "exit-1-passing-report": (1, passing, policy_msg, "infrastructure-failure", "scanner-error", "false"),
@@ -4974,6 +4985,16 @@ jobs:
             echo "✓ a policy failure reports its digest, counts, findings and the redacted reports"
           else
             echo "::error::a policy failure must report its digest, counts, findings and reports"
+            failures=$((failures+1))
+          fi
+          case="$cases/reports-without-policy-bundles/reports"
+          if [ -f "$case/policy_evaluation.json" ] && [ -f "$case/global_policy_evaluation.json" ] \
+            && ! grep -q "internal-policy-marker" "$case/policy_evaluation.json" "$case/global_policy_evaluation.json" \
+            && [ "$(jq -r '.evaluations[0].details.findings[0].trigger_id' "$case/policy_evaluation.json")" = finding-kept ] \
+            && [ "$(jq -r .pulse_eval_status "$case/policy_evaluation.json")" = fail ]; then
+            echo "✓ uploaded evaluations keep their results and drop the embedded policy bundles"
+          else
+            echo "::error::uploaded evaluations must keep their results and drop the embedded policy bundles"
             failures=$((failures+1))
           fi
           if [ -d "$cases/success-pass/diagnostics" ]; then
