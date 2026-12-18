@@ -756,9 +756,13 @@ jobs:
                   raise ValueError("the SBOM is larger than 32 MiB")
               with open(path, encoding="utf-8") as handle:
                   bom = json.load(handle)
-              components = bom.get("components") if isinstance(bom, dict) else None
-              if bom.get("bomFormat") != "CycloneDX" or not isinstance(components, list):
+              if not isinstance(bom, dict) or bom.get("bomFormat") != "CycloneDX":
                   raise ValueError("the SBOM is not CycloneDX")
+              # CycloneDX makes components optional, and Pulse's SBOM leaves the key out when the
+              # scan found none; a complete analysis (checked earlier) with no components is empty.
+              components = bom.get("components", [])
+              if not isinstance(components, list):
+                  raise ValueError("the SBOM's components are not a list")
               for component in components:
                   if not isinstance(component, dict):
                       gaps.add("malformed_component")

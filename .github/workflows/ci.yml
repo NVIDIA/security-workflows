@@ -4435,6 +4435,11 @@ jobs:
           check("bundle: a missing SBOM yields no findings", bundle(None, sbom="missing")["status"] == "NOT_COMPUTED")
           check("bundle: a non-CycloneDX file yields no findings",
                 bundle({"spdxVersion": "SPDX-2.3"})["status"] == "NOT_COMPUTED")
+          empty = bundle({"bomFormat": "CycloneDX", "specVersion": "1.5", "metadata": {}})
+          check("bundle: a CycloneDX SBOM without components (Pulse's empty scan) is an empty finding set",
+                empty["status"] == "COMPUTED" and empty["packages"] == [] and empty["unresolved"] == [], empty)
+          check("bundle: components that are not a list yield no findings",
+                bundle({"bomFormat": "CycloneDX", "components": {"name": "x"}})["status"] == "NOT_COMPUTED")
           check("bundle: malformed JSON yields no findings", bundle("{not json")["status"] == "NOT_COMPUTED")
           check("bundle: an SBOM that is not an object yields no findings", bundle([sbom])["status"] == "NOT_COMPUTED")
           partial = bundle(sbom, analysis_state="incomplete")
