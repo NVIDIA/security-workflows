@@ -15,6 +15,7 @@ Inputs and defaults are documented inline in each workflow's `workflow_call` blo
 | [`malware-image-scan-pulse.yml`](malware-image-scan-pulse.yml) | Malware (container image) | Pulse Malware Service (ReversingLabs), which pulls the image itself and scans each platform, over a Charon tunnel, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
 | [`malware-oci-artifact-scan-pulse.yml`](malware-oci-artifact-scan-pulse.yml) | Malware (OCI artifact, e.g. a Helm chart or binary) | Pulse Malware Service (ReversingLabs), which pulls the artifact itself at the digest the Pulse Validation Service resolved and scans each platform, over a Charon tunnel, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
 | [`sast-scan-codeql.yml`](sast-scan-codeql.yml) | SAST | CodeQL (`github/codeql-action`, pinned inside the workflow) |
+| [`osrb-review.yml`](osrb-review.yml) | License — OSRB review commands (`/osrb-review`, `/osrb-status`) on a pull request | Not a scan: an `issue_comment` listener calls it to read (later, request) OSRB review in nSpect over a Charon tunnel. Dry-run only in this release. See [`docs/osrb-review/README.md`](../../docs/osrb-review/README.md) |
 
 ## Using a workflow
 
