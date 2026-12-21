@@ -366,6 +366,107 @@ jobs:
           fi
           echo "✓ $ref"
 
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: '3.x'
+
+      - name: Assert the runner check comes first and refuses this GitHub-hosted runner
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          pip install --quiet pyyaml
+          python - <<'PY'
+          import os, pathlib, yaml
+          steps = yaml.safe_load(pathlib.Path(".github/workflows/secret-scan-pulse.yml").read_text())["jobs"]["pulse-secret"]["steps"]
+          assert steps[0].get("id") == "require-self-hosted", "the runner check must be the first step"
+          assert steps[0]["env"]["RUNNER_KIND"] == "$" "{{ runner.environment }}", "the runner check must read runner.environment"  # split so Actions does not expand it
+          enforce = next(s for s in steps if s["name"] == "Enforce scan result")
+          assert "steps.require-self-hosted.outcome == 'success'" in enforce["if"], "Enforce scan result must be skipped after a refused runner"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "check.sh").write_text(steps[0]["run"])
+          PY
+          [ "$RUNNER_KIND" = github-hosted ] || { echo "::error::expected a github-hosted runner, got '${RUNNER_KIND}'"; exit 1; }
+          check() { RUNNER_KIND="$1" bash -e "$RUNNER_TEMP/check.sh" 2>&1; }
+          check self-hosted > /dev/null || { echo "::error::the runner check refused self-hosted"; exit 1; }
+          for kind in "$RUNNER_KIND" ""; do
+            if out="$(check "$kind")" || [[ "$out" != *"::error::"* ]]; then
+              echo "::error::the runner check did not refuse '${kind}' with an error"
+              exit 1
+            fi
+          done
+          echo "✓ accepts self-hosted; refuses github-hosted (this runner) and empty"
+
+      - name: Assert the scanner image is not pullable anonymously
+        run: |
+          set -euo pipefail
+          manifest() {
+            local token
+            token="$(curl -fsS "https://nvcr.io/token?service=registry&scope=repository:$1:pull" | jq -r .token)"
+            curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer ${token}" \
+              -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json' \
+              "https://nvcr.io/v2/$1/manifests/$2"
+          }
+          control="$(manifest nvidia/cuda 12.4.0-base-ubuntu22.04)"
+          if [ "$control" != 200 ]; then
+            echo "::error::anonymous pull of a public nvcr.io image returned HTTP ${control}; the check cannot tell private from unreachable"
+            exit 1
+          fi
+          ref="$(sed -n 's/^ *PULSE_IMAGE: *\([^ ]*\).*/\1/p' .github/workflows/secret-scan-pulse.yml)"
+          repo="${ref#nvcr.io/}"
+          code="$(manifest "${repo%@*}" "${ref#*@}")"
+          case "$code" in
+            401|403) echo "✓ anonymous pull of ${ref%@*} refused (HTTP ${code})" ;;
+            *) echo "::error::anonymous pull of ${ref%@*} returned HTTP ${code}, expected 401 or 403"; exit 1 ;;
+          esac
+
+  secret-scan-vault-boundary:
+    name: Secret scan — Vault refuses a GitHub-hosted runner
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Attempt the scan's Vault login without reading a secret
+        env:
+          VAULT_URL: ${{ vars.NV_VAULT_URL }}
+          VAULT_JWT_PATH: ${{ vars.NVCR_VAULT_JWT_PATH }}
+          VAULT_ROLE: ${{ vars.NVCR_VAULT_ROLE }}
+          VAULT_NAMESPACE: ${{ vars.NVCR_VAULT_NAMESPACE }}
+        run: |
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+          if not all(os.environ.get(n) for n in ("VAULT_URL", "VAULT_JWT_PATH", "VAULT_ROLE")):
+              sys.exit("::error::the Vault variables are not visible to this job")
+          base = os.environ["VAULT_URL"].rstrip("/")
+          headers = {"Content-Type": "application/json"}
+          if os.environ.get("VAULT_NAMESPACE"):
+              headers["X-Vault-Namespace"] = os.environ["VAULT_NAMESPACE"]
+          oidc = urllib.request.Request(
+              os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.parse.quote("https://token.actions.githubusercontent.com", safe=""),
+              headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(oidc, timeout=30) as r:
+              jwt = json.load(r)["value"]
+          login = urllib.request.Request(
+              "%s/v1/auth/%s/login" % (base, os.environ["VAULT_JWT_PATH"].strip("/")),
+              data=json.dumps({"role": os.environ["VAULT_ROLE"], "jwt": jwt}).encode(), headers=headers, method="POST")
+          try:
+              with urllib.request.urlopen(login, timeout=20) as r:
+                  token = json.load(r)["auth"]["client_token"]
+          except urllib.error.HTTPError as e:
+              if 400 <= e.code < 500:
+                  print("✓ Vault refused the login (HTTP %d)" % e.code)
+                  sys.exit(0)
+              sys.exit("::error::Vault returned HTTP %d; inconclusive" % e.code)
+          except (urllib.error.URLError, TimeoutError) as e:
+              print("✓ Vault unreachable (%s)" % getattr(e, "reason", e))
+              sys.exit(0)
+          revoke = urllib.request.Request("%s/v1/auth/token/revoke-self" % base, data=b"",
+                                          headers=dict(headers, **{"X-Vault-Token": token}), method="POST")
+          urllib.request.urlopen(revoke, timeout=20).close()
+          sys.exit("::error::Vault accepted a login from a GitHub-hosted runner (token revoked, no secret read)")
+          PY
+
   # ============================================================================
   # Security suite — self test the fan-out and the enable-* gating.
   # It runs only when the Pulse integration environment is available.

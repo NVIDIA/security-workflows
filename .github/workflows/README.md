@@ -8,7 +8,7 @@ Inputs and defaults are documented inline in each workflow's `workflow_call` blo
 | Workflow | Scan | Scanner |
 |---|---|---|
 | [`security-suite.yml`](security-suite.yml) | Opt-in set of the scans below | Fans out in parallel to the scans the caller enables |
-| [`secret-scan-pulse.yml`](secret-scan-pulse.yml) | Secret | Pulse Secret Scanner — TruffleHog Enterprise, NVIDIA-licensed, Self-hosted runners only |
+| [`secret-scan-pulse.yml`](secret-scan-pulse.yml) | Secret | Pulse Secret Scanner — NVIDIA's internal TruffleHog-based scanner, self-hosted runners only (enforced) |
 | [`vuln-scan-pulse-oss.yml`](vuln-scan-pulse-oss.yml) | Vulnerability (SCA) | Pulse OSS CLI reporting to nSpect over a Charon tunnel, NVIDIA-internal, Self-hosted runners only |
 | [`malware-scan-pulse.yml`](malware-scan-pulse.yml) | Malware | Pulse Malware Service (ReversingLabs), which fetches the commit itself over a Charon tunnel, NVIDIA-internal, Self-hosted runners only |
 | [`malware-file-scan-pulse.yml`](malware-file-scan-pulse.yml) | Malware (one file, e.g. a release artifact) | Pulse Malware Service (ReversingLabs) on a file the job uploads, over a Charon tunnel plus a direct S3 upload, NVIDIA-internal. Needs an nv-gha-runners label (OIDC → Vault for the `nvcr.io` scanner pull); `runs-on` is not checked |
@@ -141,7 +141,7 @@ The companion local-advisory lane is the `secret-scan-trufflehog`.
 
 Scan-specific prerequisites:
 
-- **Self-hosted runners only.** The job authenticates via OIDC → Vault and pulls the scanner image from `nvcr.io`; neither is reachable from GitHub-hosted runners.
+- **Self-hosted runners only, enforced.** The job's first step fails unless GitHub reports a self-hosted runner, before any credential is requested. It then gets the `nvcr.io` pull credential from Vault (OIDC), which refuses GitHub-hosted runners. CI checks both, and that the scanner image cannot be pulled anonymously.
 - **Vault Actions variables** must be visible to the repository (`NV_VAULT_URL`, `NVCR_VAULT_*`). The scanner image is pinned by digest in the workflow.
 
 Key inputs: `runs-on` (default `linux-amd64-cpu4`), `failure_policy` (`unverified` default — fail on verified secrets, warn on unverified; `strict` — fail on any finding; `all` — warn only).
