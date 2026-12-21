@@ -4369,3 +4369,902 @@ jobs:
           fi
           [ "$failures" -eq 0 ] || exit 1
           echo "::notice::Binary index scan proven: CLEAN for linux/amd64 at ${RESOLVED} (scan ${SCAN_IDS})."
+
+  # ============================================================================
+  # Container scan (Pulse) — contract tests.
+  #
+  # The gates of container-scan-pulse.yml run here against crafted inputs and report fixtures:
+  # the contract, the pinned ProdSec policy, the registry credentials, the classification of the
+  # scanner's exit code and reports, the per-platform record, the aggregation, and enforcement.
+  # ============================================================================
+  container-scan-contract:
+    name: Container scan — contract tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: '3.x'
+
+      - name: Extract the gates from container-scan-pulse.yml
+        run: |
+          set -euo pipefail
+          pip install --quiet pyyaml
+          python - <<'PY'
+          import os, pathlib, shlex, yaml
+          workflow = yaml.safe_load(pathlib.Path(".github/workflows/container-scan-pulse.yml").read_text())
+          scan = workflow["jobs"]["scan"]
+          verdict = workflow["jobs"]["pulse-container"]
+          temp = pathlib.Path(os.environ["RUNNER_TEMP"])
+          for job, gates in ((scan, {
+                  "contract.sh": "Validate scan contract",
+                  "policy.sh": "Stage the ProdSec release policy",
+                  "registry.sh": "Write registry credentials for the scanned image",
+                  "classify.sh": "Classify scan result",
+                  "record.sh": "Record platform result",
+                  "enforce-platform.sh": "Enforce platform result",
+              }), (verdict, {
+                  "locate.sh": "Locate the platform results",
+                  "aggregate.sh": "Aggregate platform results",
+                  "enforce.sh": "Enforce scan result",
+              })):
+              steps = {step["name"]: step for step in job["steps"]}
+              for filename, step_name in gates.items():
+                  # A renamed step raises KeyError rather than leaving its gate untested.
+                  (temp / filename).write_text(steps[step_name]["run"])
+          (temp / "job-env.sh").write_text("".join(
+              "%s=%s\n" % (name, shlex.quote(str(scan["env"][key]))) for name, key in (
+                  ("ALLOWED_REGISTRY", "SCANNER_IMAGE_ALLOWED_REGISTRY"),
+                  ("PINNED_IMAGE", "SCANNER_IMAGE_REF"),
+                  ("DEFAULT_CHARON_PROXY", "CHARON_PROXY_SERVER"),
+                  ("DEFAULT_CHARON_JOIN", "CHARON_JOIN_TOKEN"),
+                  ("DEFAULT_CHARON_APP", "CHARON_APP_NAME"),
+                  ("DEFAULT_CHARON_PORT", "CHARON_LOCAL_PORT"),
+                  ("PINNED_POLICY_SHA256", "POLICY_SHA256"),
+              )))
+          PY
+          for f in contract.sh policy.sh registry.sh classify.sh record.sh enforce-platform.sh \
+            locate.sh aggregate.sh enforce.sh job-env.sh; do
+            test -s "$RUNNER_TEMP/$f"
+          done
+
+      - name: Assert the workflow's interface, permissions and scanner hardening
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, re, yaml
+          workflow = yaml.safe_load(pathlib.Path(".github/workflows/container-scan-pulse.yml").read_text())
+          call = (workflow.get("on") or workflow.get(True))["workflow_call"]
+          scan, verdict = workflow["jobs"]["scan"], workflow["jobs"]["pulse-container"]
+          problems = []
+          # Built in two parts so Actions does not evaluate the expressions in this script.
+          expr = lambda body: "$" + "{{ " + body + " }}"
+
+          def check(condition, message):
+              if not condition:
+                  problems.append(message)
+
+          # Public contract: no input may replace the pinned policy or disable what blocks.
+          check(set(call["inputs"]) == {"runs-on", "nspect_id", "image_ref", "platforms", "failure_policy",
+                                        "registry", "upload_report", "timeout_minutes", "ci_expected_result"},
+                f"unexpected inputs: {sorted(call['inputs'])}")
+          check(set(call.get("secrets", {})) == {"registry_username", "registry_password"},
+                f"unexpected secrets: {sorted(call.get('secrets', {}))}")
+          check(call["inputs"]["failure_policy"]["default"] == "strict", "failure_policy must default to strict")
+          check(call["inputs"]["platforms"]["default"] == '["linux/amd64"]', "platforms default changed")
+          check(call["inputs"]["upload_report"]["default"] is False, "upload_report must default to false")
+          for name in ("scan_result", "results", "scanned_digests", "platform_count", "scanner_image_digest"):
+              check(call["outputs"][name]["value"] == expr(f"jobs.pulse-container.outputs.{name}"),
+                    f"output {name} must come from the pulse-container job")
+              check(verdict["outputs"][name] == expr(f"steps.aggregate.outputs.{name}"),
+                    f"pulse-container output {name} must come from the aggregate step")
+
+          check(workflow["permissions"] == {}, "the workflow root must grant nothing")
+          check(scan["permissions"] == {"id-token": "write", "packages": "read"},
+                f"scan job permissions: {scan['permissions']}")
+          check(verdict["permissions"] == {}, "the verdict job must grant nothing")
+          check(scan["strategy"]["fail-fast"] is False, "one platform's failure must not cancel the others")
+          check(scan["strategy"]["matrix"]["platform"] == expr("fromJSON(inputs.platforms)"),
+                "the matrix must come from the platforms input")
+          check(str(scan["timeout-minutes"]) == expr("inputs.timeout_minutes"),
+                "timeout-minutes must be the timeout_minutes input")
+          check(verdict["needs"] == "scan" and verdict["if"] == expr("!cancelled()"),
+                "the verdict job must wait for every platform and run unless cancelled")
+
+          scanner = next(step for step in scan["steps"] if step["name"] == "Pulse container scan")["run"]
+          for flag in ("--network host", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                       '--user "$(id -u):$(id -g)"', "--env TMPDIR=/scan/tmp", ":/registry-auth:ro",
+                       ":/policy:ro", "-p /policy/policy.json", "--ignore-base-vulns=false",
+                       "--govready=false", '--prp "http://127.0.0.1:${CHARON_LOCAL_PORT}"'):
+              check(flag in scanner, f"the scanner run is missing {flag}")
+          check("--privileged" not in scanner and "--cap-add" not in scanner,
+                "the scanner must not gain privileges or capabilities")
+
+          # teleport-actions/setup puts a root-only install script first on PATH for later steps.
+          names = [step["name"] for step in scan["steps"]]
+          for step in scan["steps"][names.index("Install Charon tunnel client") + 1:]:
+              code = "\n".join(line for line in step.get("run", "").splitlines()
+                               if not line.lstrip().startswith("#"))
+              check(re.search(r"(^|[\s;&|(])install\s", code) is None,
+                    f"'{step['name']}' runs install, which resolves to Teleport's script after the tunnel setup")
+
+          for job in (scan, verdict):
+              for step in job["steps"]:
+                  uses = step.get("uses")
+                  if uses:
+                      check(re.fullmatch(r"[^@\s]+@[0-9a-f]{40}", uses) is not None,
+                            f"{uses} is not pinned to a 40-character commit SHA")
+
+          if problems:
+              raise SystemExit("::error::" + "; ".join(problems))
+          print("✓ interface, permissions, matrix, pins, scanner hardening and PATH safety are as specified")
+          PY
+
+      - name: Assert the container scan shares the malware engines' trust-boundary steps
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import pathlib, yaml
+
+          def job(name, job_id):
+              return yaml.safe_load(pathlib.Path(".github/workflows", name).read_text())["jobs"][job_id]
+
+          container = job("container-scan-pulse.yml", "scan")
+          malware = job("malware-image-scan-pulse.yml", "pulse-malware-image")
+          container_steps = {step["name"]: step for step in container["steps"]}
+          malware_steps = {step["name"]: step for step in malware["steps"]}
+
+          def renamed(value):
+              if isinstance(value, dict):
+                  return {key: renamed(child) for key, child in value.items()}
+              if isinstance(value, list):
+                  return [renamed(child) for child in value]
+              if isinstance(value, str):
+                  return value.replace("PULSE_MALWARE", "PULSE_CONTAINER").replace("pulse-malware", "pulse-container")
+              return value
+
+          def normalized(step):
+              return renamed({key: value for key, value in step.items() if key != "name"})
+
+          # These steps carry the same trust assumptions in every Pulse engine and must not diverge.
+          pairs = (
+              ("Import nvcr.io credentials from Vault", "Import nvcr.io credentials from Vault"),
+              ("Log in to nvcr.io", "Log in to nvcr.io"),
+              ("Pull Pulse container scanner image", "Pull Pulse malware scanner image"),
+              ("Log out of nvcr.io", "Log out of nvcr.io"),
+              ("Install Charon tunnel client", "Install Charon tunnel client"),
+              ("Start Charon loopback tunnel", "Start Charon loopback tunnel"),
+          )
+          drifted = [name for name, reference in pairs
+                     if normalized(container_steps[name]) != normalized(malware_steps[reference])]
+          shared_env = ("SCANNER_IMAGE_ALLOWED_REGISTRY", "CHARON_PROXY_SERVER", "CHARON_JOIN_TOKEN",
+                        "CHARON_APP_NAME", "CHARON_LOCAL_PORT")
+          drifted += [f"env {key}" for key in shared_env if container["env"].get(key) != malware["env"].get(key)]
+          if drifted:
+              raise SystemExit("::error::The container scan no longer shares: " + "; ".join(drifted))
+          print(f"✓ {len(pairs)} steps and {len(shared_env)} settings match the malware image scan")
+          PY
+
+      - name: Assert the scan contract accepts and rejects the right inputs
+        env:
+          CONTRACT: ${{ runner.temp }}/contract.sh
+        run: |
+          set -uo pipefail
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/job-env.sh"
+          failures=0
+          DIGEST="$(printf 'a%.0s' $(seq 64))"
+
+          reset_case() {
+            EVENT=push; REPOSITORY=NVIDIA/security-workflows
+            IMAGE_REF="$PINNED_IMAGE"; CLIENT_VERSION=auto
+            OIDC_URL=https://oidc.example.invalid/token; OIDC_TOKEN=placeholder-not-a-real-token
+            VAULT_URL=https://vault.example.invalid
+            CHARON_PROXY="$DEFAULT_CHARON_PROXY"; CHARON_JOIN="$DEFAULT_CHARON_JOIN"
+            CHARON_APP="$DEFAULT_CHARON_APP"; CHARON_PORT="$DEFAULT_CHARON_PORT"
+            NSPECT_ID=NSPECT-ABCD-1234; FAILURE_POLICY=strict; TIMEOUT_MINUTES=60
+            TARGET=docker.io/library/alpine:3.20; PLATFORMS='["linux/amd64"]'; MATRIX=linux/amd64
+            REGISTRY=; HAS_USER=false; HAS_PASS=false; EXPECTED_RESULT=
+          }
+
+          # The contract writes job state under RUNNER_TEMP, so each case gets its own.
+          gates="$RUNNER_TEMP"
+          run_contract() {
+            : > "$gates/out.txt"
+            : > "$gates/env.txt"
+            rm -rf "$gates/contract-temp" && mkdir -p "$gates/contract-temp"
+            code=0
+            GITHUB_EVENT_NAME="$EVENT" GITHUB_REPOSITORY="$REPOSITORY" \
+            GITHUB_ENV="$gates/env.txt" GITHUB_OUTPUT="$gates/out.txt" \
+            RUNNER_TEMP="$gates/contract-temp" \
+            ACTIONS_ID_TOKEN_REQUEST_URL="$OIDC_URL" \
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN="$OIDC_TOKEN" \
+            SCANNER_IMAGE_REF="$IMAGE_REF" SCANNER_IMAGE_ALLOWED_REGISTRY="$ALLOWED_REGISTRY" \
+            CHARON_CLIENT_VERSION="$CLIENT_VERSION" \
+            NV_VAULT_URL="$VAULT_URL" NVCR_VAULT_ROLE=role NVCR_VAULT_JWT_PATH=jwt-path \
+            NVCR_VAULT_NAMESPACE=namespace NVCR_VAULT_SECRET_PATH=secret/path \
+            CHARON_PROXY_SERVER="$CHARON_PROXY" \
+            CHARON_JOIN_TOKEN="$CHARON_JOIN" CHARON_APP_NAME="$CHARON_APP" \
+            CHARON_LOCAL_PORT="$CHARON_PORT" \
+            INPUT_NSPECT_ID="$NSPECT_ID" INPUT_FAILURE_POLICY="$FAILURE_POLICY" \
+            INPUT_TIMEOUT_MINUTES="$TIMEOUT_MINUTES" INPUT_IMAGE_REF="$TARGET" \
+            INPUT_PLATFORMS="$PLATFORMS" MATRIX_PLATFORM="$MATRIX" INPUT_REGISTRY="$REGISTRY" \
+            HAS_REGISTRY_USERNAME="$HAS_USER" HAS_REGISTRY_PASSWORD="$HAS_PASS" \
+            INPUT_CI_EXPECTED_RESULT="$EXPECTED_RESULT" \
+              bash "$CONTRACT" > "$gates/log.txt" 2>&1 || code=$?
+          }
+
+          contract_value() { sed -n "s/^$1=//p" "$gates/out.txt"; }
+
+          # expect_ok <name> [<key> <expected-value>]
+          expect_ok() {
+            local name="$1" key="${2:-}" want="${3:-}"
+            run_contract
+            if [ "$code" -ne 0 ]; then
+              echo "::error::${name}: expected the contract to accept this, exited ${code}"
+              cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1)); return
+            fi
+            if [ -n "$key" ] && [ "$(contract_value "$key")" != "$want" ]; then
+              echo "::error::${name}: ${key} was '$(contract_value "$key")', expected '${want}'"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name}"
+          }
+
+          # expect_rejected <name> <expected error substring>
+          expect_rejected() {
+            local name="$1" needle="$2"
+            run_contract
+            if [ "$code" -eq 0 ]; then
+              echo "::error::${name}: expected the contract to reject this, but it succeeded"
+              failures=$((failures+1)); return
+            fi
+            if ! grep -qF "$needle" "$RUNNER_TEMP/log.txt"; then
+              echo "::error::${name}: error did not mention '${needle}'. Got: $(grep -m1 '::error::' "$RUNNER_TEMP/log.txt")"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name} — $(grep -m1 '::error::' "$RUNNER_TEMP/log.txt" | sed 's/^::error:://' | cut -c1-110)"
+          }
+
+          reset_case; expect_ok "the default case is accepted" image_ref docker.io/library/alpine:3.20
+          reset_case; expect_ok "a Docker Hub reference resolves to docker.io" image_registry docker.io
+          reset_case; TARGET=ghcr.io/nvidia/nodewright/operator:1.2.3
+          expect_ok "a ghcr.io reference names its registry" image_registry ghcr.io
+          reset_case; TARGET=alpine:3.20
+          expect_ok "a short Docker Hub reference resolves to docker.io" image_registry docker.io
+          reset_case; TARGET=localhost:5000/team/app_x:1.0-rc.1
+          expect_ok "a registry with a port is kept" image_registry localhost:5000
+          reset_case; PLATFORMS='["linux/amd64","linux/arm64/v8"]'; MATRIX=linux/arm64/v8
+          expect_ok "a platform with a variant gets a path-free slug" platform_slug linux-arm64-v8
+          reset_case; FAILURE_POLICY=report-vulnerabilities
+          expect_ok "report-vulnerabilities is accepted"
+          reset_case; EVENT=workflow_dispatch
+          expect_ok "workflow_dispatch is accepted"
+          reset_case; REGISTRY=nvcr.io; HAS_USER=true; HAS_PASS=true
+          expect_ok "a registry with both secrets is accepted"
+          reset_case; EXPECTED_RESULT=policy-failure
+          expect_ok "ci_expected_result is accepted in this repository"
+
+          for event in pull_request pull_request_target schedule release workflow_run merge_group; do
+            reset_case; EVENT="$event"
+            expect_rejected "${event} is refused" "cannot run this scan"
+          done
+          reset_case; VAULT_URL=
+          expect_rejected "a missing Vault variable is named" "NV_VAULT_URL"
+          reset_case; OIDC_TOKEN=
+          expect_rejected "missing OIDC is refused" "GitHub OIDC is unavailable"
+          reset_case; IMAGE_REF=nvcr.io/0000000000000000/pulse/pulse-container-scanner-cli:6.5.11
+          expect_rejected "a scanner image pinned by tag is refused" "pinned by sha256 digest"
+          reset_case; IMAGE_REF="ghcr.io/attacker/scanner@sha256:${DIGEST}"
+          expect_rejected "a scanner image from another registry is refused" "pinned by sha256 digest"
+          reset_case; CLIENT_VERSION=1.2
+          expect_rejected "a malformed tunnel client version is refused" "bare semantic version"
+          reset_case; NSPECT_ID=nspect-abcd-1234
+          expect_rejected "a lowercase nSpect ID is refused" "nspect_id must be"
+          reset_case; FAILURE_POLICY=warn
+          expect_rejected "an unknown failure_policy is refused" "failure_policy must be"
+          for bad in 9 361 abc; do
+            reset_case; TIMEOUT_MINUTES="$bad"
+            expect_rejected "timeout_minutes ${bad} is refused" "timeout_minutes must be"
+          done
+          for bad in docker.io/Library/alpine:3.20 "alpine:3.20 extra" "alpine:3.20?x=1" \
+            "alpine#fragment" ../alpine docker.io/library/../alpine docker.io/library/alpine \
+            localhost:5000/team/app "alpine:a,b" "alpine:-tag" "" "$(printf 'a%.0s' $(seq 513))"; do
+            reset_case; TARGET="$bad"
+            expect_rejected "image_ref '${bad:0:30}' is refused" "image_ref must be an image reference with a tag"
+          done
+          for bad in "ghcr.io/nvidia/nodewright/operator@sha256:${DIGEST}" \
+            "ghcr.io/nvidia/nodewright/operator:1.2.3@sha256:${DIGEST}" "alpine@sha256:abc"; do
+            reset_case; TARGET="$bad"
+            expect_rejected "digest reference '${bad:0:40}' is refused" "must name a tag, not a digest"
+          done
+          reset_case; PLATFORMS=linux/amd64
+          expect_rejected "a platforms value that is not JSON is refused" "platforms must be a JSON array"
+          reset_case; PLATFORMS='[]'
+          expect_rejected "an empty platforms list is refused" "non-empty JSON array"
+          reset_case; PLATFORMS='[1]'
+          expect_rejected "a non-string platform is refused" "non-empty JSON array"
+          reset_case; PLATFORMS='["linux/amd64","linux/amd64"]'
+          expect_rejected "a repeated platform is refused" "must not repeat"
+          reset_case; PLATFORMS='["linux/amd64","linux/arm64","linux/arm64/v8","linux/arm/v5","linux/arm/v6","linux/arm/v7","linux/386","linux/ppc64le","linux/s390x"]'
+          expect_rejected "more than 8 platforms are refused" "more than 8"
+          reset_case; PLATFORMS='["linux/sparc64"]'; MATRIX=linux/sparc64
+          expect_rejected "an unsupported platform is refused" "does not support"
+          reset_case; PLATFORMS='["linux/amd64"]'; MATRIX=linux/arm64
+          expect_rejected "a matrix platform outside the list is refused" "not in the platforms input"
+          reset_case; REGISTRY=nvcr.io/team; HAS_USER=true; HAS_PASS=true
+          expect_rejected "a registry with a path is refused" "registry must be a registry host"
+          reset_case; REGISTRY=nvcr.io
+          expect_rejected "a registry without its secrets is refused" "needs both"
+          reset_case; REGISTRY=nvcr.io; HAS_USER=true
+          expect_rejected "a registry with only a username is refused" "needs both"
+          reset_case; HAS_USER=true; HAS_PASS=true
+          expect_rejected "registry secrets without a registry are refused" "need the registry input"
+          reset_case; EXPECTED_RESULT=policy-failure; REPOSITORY=NVIDIA/another-repository
+          expect_rejected "ci_expected_result is refused in any other repository" "reserved for NVIDIA/security-workflows"
+          reset_case; EXPECTED_RESULT=success
+          expect_rejected "an unknown ci_expected_result is refused" "must be empty or policy-failure"
+
+          reset_case; PLATFORMS='["linux/amd64","linux/arm64/v8"]'; MATRIX=linux/arm64/v8
+          run_contract
+          scan_key="$(contract_value call_key)"
+          : > "$gates/locate-out.txt"
+          RUNNER_TEMP="$gates/contract-temp" GITHUB_OUTPUT="$gates/locate-out.txt" \
+          INPUT_IMAGE_REF="$TARGET" INPUT_PLATFORMS="$PLATFORMS" INPUT_NSPECT_ID="$NSPECT_ID" \
+            bash "$gates/locate.sh" > "$gates/log.txt" 2>&1
+          verdict_key="$(sed -n 's/^call_key=//p' "$gates/locate-out.txt")"
+          if [[ "$scan_key" =~ ^[0-9a-f]{12}$ && "$scan_key" == "$verdict_key" ]]; then
+            echo "✓ the scan and verdict jobs derive the same call key"
+          else
+            echo "::error::call keys differ or are malformed: scan '${scan_key}', verdict '${verdict_key}'"
+            failures=$((failures+1))
+          fi
+          reset_case; PLATFORMS='["linux/amd64","linux/arm64/v8"]'; MATRIX=linux/amd64
+          run_contract
+          if [ "$(contract_value call_key)" = "$scan_key" ]; then
+            echo "✓ every platform job of one call shares the call key"
+          else
+            echo "::error::platform jobs of the same call derived different call keys"
+            failures=$((failures+1))
+          fi
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} contract case(s) failed"
+            exit 1
+          fi
+          echo "All container scan contract cases passed."
+
+      - name: Assert the ProdSec release policy is staged unchanged
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/job-env.sh"
+          # Checksum of ProdSec's prodsec_approved_release_policy.json; a change needs ProdSec's
+          # acknowledgment.
+          expected=0562eb41659be1db17a8e555bd251ac14e08663b049df643869e5024b2a7a4e5
+          if [ "$PINNED_POLICY_SHA256" != "$expected" ]; then
+            echo "::error::POLICY_SHA256 is ${PINNED_POLICY_SHA256}, not the ProdSec release policy's ${expected}."
+            exit 1
+          fi
+          dir="$(mktemp -d)"
+          PULSE_CONTAINER_POLICY_DIR="$dir" POLICY_SHA256="$PINNED_POLICY_SHA256" GITHUB_OUTPUT="$dir/out" \
+            bash "$RUNNER_TEMP/policy.sh"
+          python3 - "$dir/policy.json" <<'PY'
+          import json, os, stat, sys
+          path = sys.argv[1]
+          policy = json.load(open(path))
+          assert policy.get("id") == "prodsec-approved-release-policy-bundle", policy.get("id")
+          # Global VEX is merged into the first mapping, so the bundle needs one.
+          assert isinstance(policy.get("mappings"), list) and policy["mappings"], "the policy has no mapping"
+          assert stat.S_IMODE(os.stat(path).st_mode) == 0o444, "the staged policy must be read-only"
+          print("✓ the staged policy is ProdSec's release bundle, read-only, with a mapping for global VEX")
+          PY
+          other="$(mktemp -d)"
+          if PULSE_CONTAINER_POLICY_DIR="$other" POLICY_SHA256="$(printf '0%.0s' $(seq 64))" \
+              GITHUB_OUTPUT="$other/out" bash "$RUNNER_TEMP/policy.sh" > "$other/log" 2>&1; then
+            echo "::error::A policy that does not match its pinned SHA-256 must be refused."
+            exit 1
+          fi
+          grep -qF "does not match its pinned SHA-256" "$other/log"
+          echo "✓ a policy that does not match its pinned SHA-256 is refused"
+
+      - name: Assert registry credentials reach only the hosts they belong to
+        run: |
+          set -uo pipefail
+          failures=0
+          # run_registry <image-registry> <registry> <username> <password> <job-token>
+          run_registry() {
+            dir="$(mktemp -d)"
+            : > "$dir/out"
+            code=0
+            IMAGE_REGISTRY="$1" INPUT_REGISTRY="$2" REGISTRY_USERNAME="$3" REGISTRY_PASSWORD="$4" \
+            JOB_TOKEN_USER=ci-actor JOB_TOKEN="$5" PULSE_CONTAINER_REGISTRY_AUTH_DIR="$dir" \
+            GITHUB_OUTPUT="$dir/out" bash "$RUNNER_TEMP/registry.sh" > "$dir/log" 2>&1 || code=$?
+          }
+          hosts() { jq -r '.auths | keys | join(",")' "$dir/config.json"; }
+          user_for() { jq -r --arg host "$1" '.auths[$host].auth' "$dir/config.json" | base64 -d | cut -d: -f1; }
+
+          # expect_hosts <name> <expected-hosts> [<host> <expected-user>]
+          expect_hosts() {
+            local name="$1" want="$2" host="${3:-}" user="${4:-}"
+            if [ "$code" -ne 0 ] || [ "$(hosts)" != "$want" ]; then
+              echo "::error::${name}: exit ${code}, hosts '$(hosts 2>/dev/null)', expected '${want}'"
+              failures=$((failures+1)); return
+            fi
+            if [ -n "$host" ] && [ "$(user_for "$host")" != "$user" ]; then
+              echo "::error::${name}: ${host} carries user '$(user_for "$host")', expected '${user}'"
+              failures=$((failures+1)); return
+            fi
+            if [ "$(stat -c %a "$dir/config.json")" != 600 ]; then
+              echo "::error::${name}: the auth file must be mode 600"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ ${name}"
+          }
+
+          run_registry ghcr.io "" "" "" job-token-placeholder
+          expect_hosts "a ghcr.io image is pulled with the job token" ghcr.io ghcr.io ci-actor
+          run_registry docker.io "" "" "" job-token-placeholder
+          expect_hosts "the job token stays out of a non-ghcr.io pull" ""
+          run_registry nvcr.io nvcr.io svc-user placeholder-password job-token-placeholder
+          expect_hosts "caller credentials reach their registry" nvcr.io nvcr.io svc-user
+          run_registry ghcr.io ghcr.io svc-user placeholder-password job-token-placeholder
+          expect_hosts "caller credentials for ghcr.io replace the job token" ghcr.io ghcr.io svc-user
+          run_registry ghcr.io nvcr.io svc-user placeholder-password job-token-placeholder
+          expect_hosts "caller credentials and the job token can coexist" "ghcr.io,nvcr.io" nvcr.io svc-user
+          if grep -qF placeholder-password "$dir/log"; then
+            echo "::error::the registry password reached the step log"
+            failures=$((failures+1))
+          elif [ "$(grep -c '^::add-mask::' "$dir/log")" -ne 2 ]; then
+            echo "::error::every encoded credential must be masked"
+            failures=$((failures+1))
+          else
+            echo "✓ encoded credentials are masked and the password never reaches the log"
+          fi
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} registry case(s) failed"
+            exit 1
+          fi
+
+      - name: Assert classification reconciles the exit code with the reports and fails closed
+        env:
+          CLASSIFY: ${{ runner.temp }}/classify.sh
+        run: |
+          set -uo pipefail
+          failures=0
+          cases="$RUNNER_TEMP/container-classify-cases"
+          rm -rf "$cases"
+
+          python3 - "$cases" <<'PY'
+          import base64, json, pathlib, sys
+
+          root = pathlib.Path(sys.argv[1])
+          digest = "sha256:" + "b" * 64
+
+          def vulns(requires=0, image_digest=digest):
+              return {"image_digest": image_digest,
+                      "vuln_counts": {"Critical": 0, "High": requires, "Medium": 3, "Low": 1,
+                                      "RequiresAction": requires},
+                      "vulnerabilities": [
+                          {"vuln": f"CVE-2026-{1000 + i}", "severity": "High", "package_name": "busybox",
+                           "package_version": "1.38.0-r9", "fix": "None", "requires_action": True}
+                          for i in range(requires)]}
+
+          def evaluation(status, severity=None):
+              entry = {"status": status, "details": {"findings": []}}
+              if severity:
+                  entry["evaluation_problems"] = [{
+                      "severity": severity, "problem_type": "TypeError",
+                      "details": "expected string or bytes-like object, got 'NoneType'"}]
+              return {"evaluations": [entry]}
+
+          def release(status, severity=None):
+              return dict(evaluation("fail" if severity == "error" else status, severity),
+                          pulse_eval_status=status)
+
+          def bundled(status):
+              document = evaluation(status)
+              document["evaluations"][0]["details"].update(
+                  policy={"id": "internal-bundle", "description": "internal-policy-marker"},
+                  findings=[{"trigger_id": "finding-kept"}])
+              return document
+
+          passing = {"vulns.json": vulns(), "policy_evaluation.json": {"pulse_eval_status": "pass"},
+                     "global_policy_evaluation.json": evaluation("pass")}
+          policy_failed = {"vulns.json": vulns(9), "policy_evaluation.json": {"pulse_eval_status": "fail"},
+                           "global_policy_evaluation.json": evaluation("pass")}
+          policy_msg = "Error: policy evaluation failed! Check policy_evaluation.json for failures\n"
+          global_msg = "Error: global content checks failed! Check global_policy_evaluation.json for failure\n"
+
+          # name: (exit code, reports, raw log, result, diagnostic category, cached)
+          cases = {
+              "success-pass": (0, passing, "Scan completed!\n", "success", "none", "false"),
+              "success-warn": (0, dict(passing, **{"policy_evaluation.json": {"pulse_eval_status": "warn"}}),
+                               "Scan completed!\n", "success", "none", "false"),
+              "success-cached": (0, passing, "Image Digest has already been scanned by Anchore, skipping SBOM generation...\n",
+                                 "success", "none", "true"),
+              "policy-failure": (1, policy_failed, policy_msg, "policy-failure", "none", "false"),
+              "content-check-failure": (255, dict(policy_failed, **{"global_policy_evaluation.json": evaluation("fail")}),
+                                        global_msg, "content-check-failure", "none", "false"),
+              "evaluation-error": (255, dict(passing, **{
+                                       "policy_evaluation.json": release("pass", "error"),
+                                       "global_policy_evaluation.json": evaluation("fail", "error")}),
+                                   global_msg, "infrastructure-failure", "evaluation-error", "false"),
+              "evaluation-error-passing-scan": (0, dict(passing, **{"policy_evaluation.json": release("pass", "error")}),
+                                                "Scan completed!\n", "infrastructure-failure", "evaluation-error",
+                                                "false"),
+              "evaluation-warning-passes": (0, dict(passing, **{
+                                                "global_policy_evaluation.json": evaluation("pass", "warn")}),
+                                            "Scan completed!\n", "success", "none", "false"),
+              "reports-without-policy-bundles": (1, dict(policy_failed, **{
+                                                     "policy_evaluation.json": dict(bundled("fail"), pulse_eval_status="fail"),
+                                                     "global_policy_evaluation.json": bundled("pass")}),
+                                                 policy_msg, "policy-failure", "none", "false"),
+              "exit-1-without-message": (1, policy_failed, "Error: something else\n",
+                                         "infrastructure-failure", "scanner-error", "false"),
+              "exit-1-passing-report": (1, passing, policy_msg, "infrastructure-failure", "scanner-error", "false"),
+              "exit-255-passing-checks": (255, passing, global_msg, "infrastructure-failure", "scanner-error", "false"),
+              "exit-0-without-policy": (0, {"vulns.json": vulns(), "global_policy_evaluation.json": evaluation("pass")},
+                                        "Scan completed!\n", "infrastructure-failure", "report-incomplete", "false"),
+              "exit-0-failing-policy": (0, policy_failed, "", "infrastructure-failure", "report-incomplete", "false"),
+              "exit-0-without-digest": (0, dict(passing, **{"vulns.json": vulns(image_digest="")}), "",
+                                        "infrastructure-failure", "report-incomplete", "false"),
+              "access-denied": (1, {}, "Container Scan Failed, retrying...error: 1 error occurred:\n"
+                                "\t* unable to connect to Anchore Enterprise: 403 Forbidden\n",
+                                "infrastructure-failure", "access-denied", "false"),
+              "disk-full": (1, {}, "failed to fetch layer 32: write /scan/tmp/layer: no space left on device\n",
+                            "infrastructure-failure", "disk-full", "false"),
+              "image-not-found": (1, {}, "reading manifest 13.5.1-devel in nvcr.io/nvidia/cuda: manifest unknown\n",
+                                  "infrastructure-failure", "image-not-found", "false"),
+              "registry-access-denied": (1, {}, "Error while verifying access for image. Please check that credentials are provided\n",
+                                         "infrastructure-failure", "registry-access-denied", "false"),
+              "scanner-crashed": (2, {}, "panic: runtime error: invalid memory address\n",
+                                  "infrastructure-failure", "scanner-crashed", "false"),
+              "unknown-flag": (1, {}, "Error: unknown flag: --govready\n",
+                               "infrastructure-failure", "scanner-version-unsupported", "false"),
+          }
+          for name, (code, reports, raw, result, category, cached) in cases.items():
+              case = root / name
+              (case / "output").mkdir(parents=True)
+              (case / "auth").mkdir()
+              for report, payload in reports.items():
+                  (case / "output" / report).write_text(json.dumps(payload))
+              (case / "output" / "pulse-cli.log").write_text(json.dumps({"level": "info", "versionCLI": "e0b0257d"}) + "\n")
+              (case / "raw.log").write_text(raw)
+              (case / "auth" / "config.json").write_text(json.dumps({"auths": {}}))
+              (case / "expected").write_text(f"{code}\n{result}\n{category}\n{cached}\n")
+
+          case = root / "redaction"
+          (case / "output").mkdir(parents=True)
+          (case / "auth").mkdir()
+          jwt = "eyJhbGciOiJSUzI1NiJ9." + "c" * 20 + "." + "d" * 20
+          (case / "raw.log").write_text(
+              f"token: {jwt}\nAuthorization: Bearer abcdefghijklmnop\npassword=hunter2-placeholder\n"
+              "nSpect NSPECT-ABCD-1234 failed\nregistry said placeholder-registry-secret\n"
+              "error: unable to connect to Anchore Enterprise: 403 Forbidden\n")
+          encoded = base64.b64encode(b"svc-user:placeholder-registry-secret").decode()
+          (case / "auth" / "config.json").write_text(json.dumps({"auths": {"nvcr.io": {"auth": encoded}}}))
+          (case / "expected").write_text("1\ninfrastructure-failure\naccess-denied\nfalse\n")
+          PY
+
+          for case in "$cases"/*/; do
+            name="$(basename "$case")"
+            { read -r code; read -r want_result; read -r want_category; read -r want_cached; } < "$case/expected"
+            : > "$case/out.txt"
+            status=0
+            SCANNER_EXIT="$code" INPUT_NSPECT_ID=NSPECT-ABCD-1234 INPUT_UPLOAD_REPORT=true \
+            PULSE_CONTAINER_WORK_DIR="$case" PULSE_CONTAINER_RAW_LOG="$case/raw.log" \
+            PULSE_CONTAINER_REGISTRY_AUTH_DIR="$case/auth" GITHUB_OUTPUT="$case/out.txt" \
+            ACTIONS_ID_TOKEN_REQUEST_TOKEN=placeholder-oidc-request-token \
+            SCANNER_IMAGE_REF=nvcr.io/example/scanner@sha256:0000 \
+              bash "$CLASSIFY" > "$case/log.txt" 2>&1 || status=$?
+            got_result="$(sed -n 's/^scan_result=//p' "$case/out.txt")"
+            got_category="$(sed -n 's/^diagnostic_category=//p' "$case/out.txt")"
+            got_cached="$(sed -n 's/^cached=//p' "$case/out.txt")"
+            if [ "$status" -ne 0 ] || [ "$got_result" != "$want_result" ] \
+              || [ "$got_category" != "$want_category" ] || [ "$got_cached" != "$want_cached" ]; then
+              echo "::error::${name}: got '${got_result}/${got_category}/cached=${got_cached}' (exit ${status}), expected '${want_result}/${want_category}/cached=${want_cached}'"
+              cat "$case/log.txt"
+              failures=$((failures+1))
+              continue
+            fi
+            echo "✓ ${name} → ${got_result} (${got_category})"
+          done
+
+          case="$cases/policy-failure"
+          if [ "$(sed -n 's/^digest=//p' "$case/out.txt")" = "sha256:$(printf 'b%.0s' $(seq 64))" ] \
+            && [ "$(sed -n 's/^counts=//p' "$case/out.txt" | jq -r .requires_action)" = 9 ] \
+            && [ "$(grep -c '^| CVE-2026-' "$case/blocking.md")" = 9 ] \
+            && [ "$(sed -n 's/^report_ready=//p' "$case/out.txt")" = true ]; then
+            echo "✓ a policy failure reports its digest, counts, findings and the redacted reports"
+          else
+            echo "::error::a policy failure must report its digest, counts, findings and reports"
+            failures=$((failures+1))
+          fi
+          case="$cases/reports-without-policy-bundles/reports"
+          if [ -f "$case/policy_evaluation.json" ] && [ -f "$case/global_policy_evaluation.json" ] \
+            && ! grep -q "internal-policy-marker" "$case/policy_evaluation.json" "$case/global_policy_evaluation.json" \
+            && [ "$(jq -r '.evaluations[0].details.findings[0].trigger_id' "$case/policy_evaluation.json")" = finding-kept ] \
+            && [ "$(jq -r .pulse_eval_status "$case/policy_evaluation.json")" = fail ]; then
+            echo "✓ uploaded evaluations keep their results and drop the embedded policy bundles"
+          else
+            echo "::error::uploaded evaluations must keep their results and drop the embedded policy bundles"
+            failures=$((failures+1))
+          fi
+          if [ -d "$cases/success-pass/diagnostics" ]; then
+            echo "::error::a successful scan must not keep scanner output"
+            failures=$((failures+1))
+          else
+            echo "✓ a successful scan keeps no scanner output"
+          fi
+          case="$cases/evaluation-error"
+          if grep -qF "::error::Anchore evaluation problem: TypeError: expected string or bytes-like object" "$case/log.txt" \
+            && [ "$(sed -n 's/^report_ready=//p' "$case/out.txt")" = true ]; then
+            echo "✓ an evaluation error names Anchore's problem and keeps the reports for Pulse"
+          else
+            echo "::error::an evaluation error must name Anchore's problem and keep the reports"
+            failures=$((failures+1))
+          fi
+          log="$cases/redaction/diagnostics/scanner-output.log"
+          leaked=0
+          for secret in eyJhbGciOiJSUzI1NiJ9 abcdefghijklmnop hunter2-placeholder NSPECT-ABCD-1234 placeholder-registry-secret; do
+            if [ ! -f "$log" ] || grep -qF "$secret" "$log"; then
+              echo "::error::'${secret}' survived into the sanitized scanner output"
+              leaked=1
+            fi
+          done
+          if [ "$leaked" -eq 0 ]; then
+            echo "✓ tokens, passwords, the nSpect ID and registry credentials are redacted from diagnostics"
+          else
+            failures=$((failures+1))
+          fi
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} classification case(s) failed"
+            exit 1
+          fi
+          echo "All container scan classification cases passed."
+
+      - name: Assert the platform record and the aggregation fail closed
+        run: |
+          set -uo pipefail
+          failures=0
+          base="$RUNNER_TEMP/container-aggregate"
+          rm -rf "$base" && mkdir -p "$base"
+          d1="sha256:$(printf '1%.0s' $(seq 64))"; d2="sha256:$(printf '2%.0s' $(seq 64))"
+          scanner="sha256:$(printf 'e%.0s' $(seq 64))"
+
+          # Both gates write under RUNNER_TEMP, so each case points it at its own directory.
+          gates="$RUNNER_TEMP"
+          # record <dir> <platform> <slug> <result> <category> <digest>
+          record() {
+            mkdir -p "$1"
+            RUNNER_TEMP="$1" PLATFORM="$2" PLATFORM_SLUG="$3" SCAN_RESULT="$4" DIAGNOSTIC_CATEGORY="$5" \
+            DIGEST="$6" SCANNER_EXIT=0 POLICY_STATUS=pass GLOBAL_POLICY_STATUS=pass \
+            COUNTS='{"critical":0,"high":0,"medium":2,"low":1,"requires_action":0}' CACHED=false \
+            SCANNER_VERSION=e0b0257d SCANNER_DIGEST="$scanner" \
+              bash "$gates/record.sh" > "$1/log.txt" 2>&1
+          }
+          # aggregate <results-dir> <platforms-json>; outputs land in $out
+          aggregate() {
+            out="$1/out.txt"; : > "$out"
+            code=0
+            RUNNER_TEMP="$1" RESULTS_DIR="$1/pulse-container-result" INPUT_PLATFORMS="$2" GITHUB_OUTPUT="$out" \
+              bash "$gates/aggregate.sh" > "$1/aggregate-log.txt" 2>&1 || code=$?
+          }
+          value() { sed -n "s/^$1=//p" "$out"; }
+
+          # expect_overall <name> <result> <completed> [<scanned-digests>]
+          expect_overall() {
+            if [ "$code" -ne 0 ] || [ "$(value scan_result)" != "$2" ] || [ "$(value completed_count)" != "$3" ] \
+              || { [ $# -ge 4 ] && [ "$(value scanned_digests)" != "$4" ]; }; then
+              echo "::error::$1: got '$(value scan_result)', completed $(value completed_count), digests '$(value scanned_digests)' (exit ${code})"
+              failures=$((failures+1)); return
+            fi
+            echo "✓ $1"
+          }
+
+          dir="$base/two-pass"
+          record "$dir" linux/amd64 linux-amd64 success none "$d1"
+          record "$dir" linux/arm64/v8 linux-arm64-v8 success none "$d2"
+          aggregate "$dir" '["linux/amd64","linux/arm64/v8"]'
+          expect_overall "every platform passing passes" success 2 "linux/amd64@${d1},linux/arm64/v8@${d2}"
+          if [ "$(value scanner_image_digest)" = "$scanner" ] && [ "$(value platform_count)" = 2 ] \
+            && [ "$(value results | jq -r 'map(.platform) | join(",")')" = "linux/amd64,linux/arm64/v8" ]; then
+            echo "✓ the results output carries one record per platform and the scanner digest"
+          else
+            echo "::error::the results output, platform count or scanner digest is wrong"
+            failures=$((failures+1))
+          fi
+
+          dir="$base/mixed"
+          record "$dir" linux/amd64 linux-amd64 success none "$d1"
+          record "$dir" linux/arm64/v8 linux-arm64-v8 policy-failure none "$d2"
+          aggregate "$dir" '["linux/amd64","linux/arm64/v8"]'
+          expect_overall "one failing policy fails the image" policy-failure 2
+
+          dir="$base/content"
+          record "$dir" linux/amd64 linux-amd64 policy-failure none "$d1"
+          record "$dir" linux/arm64/v8 linux-arm64-v8 content-check-failure none "$d2"
+          aggregate "$dir" '["linux/amd64","linux/arm64/v8"]'
+          expect_overall "a content-check failure outranks a policy failure" content-check-failure 2
+
+          dir="$base/missing"
+          record "$dir" linux/amd64 linux-amd64 success none "$d1"
+          aggregate "$dir" '["linux/amd64","linux/arm64/v8"]'
+          expect_overall "a platform without a result fails closed" infrastructure-failure 1 "linux/amd64@${d1}"
+          if [ "$(value results | jq -r '.[1].diagnostic_category')" = result-missing ]; then
+            echo "✓ the missing platform is named result-missing"
+          else
+            echo "::error::the missing platform must be named result-missing"
+            failures=$((failures+1))
+          fi
+
+          dir="$base/invalid"
+          record "$dir" linux/amd64 linux-amd64 success none "not-a-digest"
+          aggregate "$dir" '["linux/amd64"]'
+          expect_overall "a malformed record fails closed" infrastructure-failure 0 ""
+
+          dir="$base/not-run"
+          record "$dir" linux/amd64 linux-amd64 "" "" ""
+          if [ "$(jq -r '.scan_result + "/" + .diagnostic_category' "$dir/pulse-container-result/linux-amd64.json")" \
+            = "infrastructure-failure/scan-not-run" ]; then
+            echo "✓ a platform that never classified records scan-not-run"
+          else
+            echo "::error::a platform that never classified must record infrastructure-failure/scan-not-run"
+            failures=$((failures+1))
+          fi
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} aggregation case(s) failed"
+            exit 1
+          fi
+
+      - name: Assert enforcement and the self-test switch
+        run: |
+          set -uo pipefail
+          failures=0
+
+          # platform <policy> <exit> <result> [category]
+          platform() {
+            code=0
+            FAILURE_POLICY="$1" SCANNER_EXIT="$2" SCAN_RESULT="$3" DIAGNOSTIC_CATEGORY="${4:-none}" \
+            BLOCKING_COUNT=3 PLATFORM=linux/amd64 CI_EXPECTED_RESULT="${EXPECTED:-}" \
+            GITHUB_REPOSITORY="${REPO:-NVIDIA/security-workflows}" \
+              bash "$RUNNER_TEMP/enforce-platform.sh" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+          }
+          # overall <policy> <result> <completed> <count>
+          overall() {
+            code=0
+            FAILURE_POLICY="$1" SCAN_RESULT="$2" COMPLETED_COUNT="$3" PLATFORM_COUNT="$4" \
+            CI_EXPECTED_RESULT="${EXPECTED:-}" GITHUB_REPOSITORY="${REPO:-NVIDIA/security-workflows}" \
+              bash "$RUNNER_TEMP/enforce.sh" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+          }
+          # expect <pass|fail> <name> <platform|overall> <arguments...>
+          expect() {
+            local want="$1" name="$2" gate="$3"; shift 3
+            "$gate" "$@"
+            if { [ "$want" = pass ] && [ "$code" -ne 0 ]; } || { [ "$want" = fail ] && [ "$code" -eq 0 ]; }; then
+              echo "::error::${name}: expected the job to ${want}, exited ${code}"
+              cat "$RUNNER_TEMP/log.txt"; failures=$((failures+1)); return
+            fi
+            echo "✓ ${name}"
+          }
+
+          EXPECTED=; REPO=
+          expect pass "a passing platform passes"                    platform strict 0 success
+          expect fail "a failing policy blocks under strict"         platform strict 1 policy-failure
+          expect pass "report-vulnerabilities warns on a failing policy" platform report-vulnerabilities 1 policy-failure
+          expect fail "a content-check failure blocks under strict"  platform strict 255 content-check-failure
+          expect fail "a content-check failure blocks under report-vulnerabilities" \
+            platform report-vulnerabilities 255 content-check-failure
+          expect fail "an infrastructure failure blocks under report-vulnerabilities" \
+            platform report-vulnerabilities 1 infrastructure-failure scanner-error
+          expect fail "a scan that never ran blocks"                 platform strict "" ""
+          expect fail "an access-denied scan blocks"                 platform strict 1 infrastructure-failure access-denied
+          if grep -qF "Charon tenant must list the calling ref and grant the pulse-anchore routes" "$RUNNER_TEMP/log.txt"; then
+            echo "✓ an access-denied scan names the tenant and the pulse-anchore routes"
+          else
+            echo "::error::an access-denied scan must name the tenant and the pulse-anchore routes"
+            failures=$((failures+1))
+          fi
+          expect pass "the whole image passing passes"               overall strict success 2 2
+          expect fail "a failing policy blocks the image under strict" overall strict policy-failure 2 2
+          expect pass "report-vulnerabilities warns for the image"   overall report-vulnerabilities policy-failure 2 2
+          expect fail "a content-check failure blocks the image"     overall report-vulnerabilities content-check-failure 2 2
+          expect fail "an incomplete image blocks"                   overall report-vulnerabilities infrastructure-failure 1 2
+          expect fail "an aggregation that never ran blocks"         overall strict "" 0 0
+
+          EXPECTED=policy-failure
+          expect pass "the platform self-test passes on the policy failure it expects" platform strict 1 policy-failure
+          expect fail "the platform self-test blocks on any other result"            platform strict 0 success
+          expect pass "the image self-test passes when every platform completed"     overall strict policy-failure 1 1
+          expect fail "the image self-test blocks when a platform did not complete"  overall strict policy-failure 1 2
+          REPO=NVIDIA/another-repository
+          expect fail "the self-test switch blocks in any other repository"          platform strict 1 policy-failure
+          expect fail "the image self-test switch blocks in any other repository"    overall strict policy-failure 1 1
+
+          if [ "$failures" -ne 0 ]; then
+            echo "::error::${failures} enforcement case(s) failed"
+            exit 1
+          fi
+          echo "All container scan enforcement cases passed."
+
+  # ============================================================================
+  # Container scan (Pulse) — live integration.
+  #
+  # Gated on ENABLE_PULSE_INTEGRATION and ENABLE_CONTAINER_SCAN_INTEGRATION. The lanes require the
+  # pulse-anchore grant on this repository's Charon tenant, which covers refs/heads/main only.
+  # ============================================================================
+  container-scan-pulse-clean:
+    name: Container scan (Pulse) — clean multi-platform image
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' && vars.ENABLE_CONTAINER_SCAN_INTEGRATION == 'true' && github.ref == 'refs/heads/main' }}
+    permissions:
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/container-scan-pulse.yml
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      image_ref: gcr.io/distroless/static-debian12:nonroot
+      platforms: '["linux/amd64","linux/arm64/v8"]'
+
+  container-scan-pulse-policy:
+    name: Container scan (Pulse) — policy self-test
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' && vars.ENABLE_CONTAINER_SCAN_INTEGRATION == 'true' && github.ref == 'refs/heads/main' }}
+    permissions:
+      id-token: write
+      packages: read
+    uses: ./.github/workflows/container-scan-pulse.yml
+    with:
+      nspect_id: ${{ vars.NSPECT_ID }}
+      # End of life, so the ProdSec release policy fails on it.
+      image_ref: docker.io/library/alpine:3.18.0
+      platforms: '["linux/amd64"]'
+      ci_expected_result: policy-failure
+
+  container-scan-assert-outcomes:
+    name: Container scan — assert the results reached the caller
+    needs: [container-scan-pulse-clean, container-scan-pulse-policy]
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require a pass on both platforms of the clean image and a policy failure for the other
+        env:
+          CLEAN_RESULT: ${{ needs.container-scan-pulse-clean.outputs.scan_result }}
+          CLEAN_DIGESTS: ${{ needs.container-scan-pulse-clean.outputs.scanned_digests }}
+          CLEAN_COUNT: ${{ needs.container-scan-pulse-clean.outputs.platform_count }}
+          SCANNER_DIGEST: ${{ needs.container-scan-pulse-clean.outputs.scanner_image_digest }}
+          POLICY_RESULT: ${{ needs.container-scan-pulse-policy.outputs.scan_result }}
+          POLICY_RESULTS: ${{ needs.container-scan-pulse-policy.outputs.results }}
+        run: |
+          set -euo pipefail
+          failures=0
+          if [ "$CLEAN_RESULT" != success ] || [ "$CLEAN_COUNT" != 2 ]; then
+            echo "::error::Expected success on 2 platforms of the clean image; got '${CLEAN_RESULT}' on '${CLEAN_COUNT}'."
+            failures=$((failures + 1))
+          fi
+          if ! [[ "$CLEAN_DIGESTS" =~ ^linux/amd64@sha256:[0-9a-f]{64},linux/arm64/v8@sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The clean result does not name both platform digests (got '${CLEAN_DIGESTS}')."
+            failures=$((failures + 1))
+          fi
+          if ! [[ "$SCANNER_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The scan did not record the pinned scanner digest (got '${SCANNER_DIGEST}')."
+            failures=$((failures + 1))
+          fi
+          if [ "$POLICY_RESULT" != policy-failure ]; then
+            echo "::error::Expected policy-failure for the end-of-life image; got '${POLICY_RESULT}'."
+            failures=$((failures + 1))
+          fi
+          if ! jq -e 'length == 1 and .[0].policy_status == "fail" and .[0].global_policy_status == "pass"
+                      and .[0].counts.requires_action > 0' <<< "$POLICY_RESULTS" >/dev/null; then
+            echo "::error::The policy result does not carry a failing policy with findings that require action."
+            failures=$((failures + 1))
+          fi
+          [ "$failures" -eq 0 ] || exit 1
+          echo "::notice::Container scan proven: success for ${CLEAN_DIGESTS}, policy-failure for the end-of-life image."
