@@ -558,6 +558,9 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    outputs:
+      oidc_login: ${{ steps.extract.outputs.oidc_login }}
+      oidc_env: ${{ steps.extract.outputs.oidc_env }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
         with:
@@ -568,11 +571,12 @@ jobs:
           python-version: '3.x'
 
       - name: Extract the gates from vuln-scan-pulse-oss.yml
+        id: extract
         run: |
           set -euo pipefail
           pip install --quiet pyyaml
           python - <<'PY'
-          import os, pathlib, re, shlex, yaml
+          import base64, os, pathlib, re, shlex, yaml
           workflow = yaml.safe_load(pathlib.Path(".github/workflows/vuln-scan-pulse-oss.yml").read_text())
           job = workflow["jobs"]["pulse-oss"]
           steps = {step["name"]: step for step in job["steps"]}
@@ -599,11 +603,18 @@ jobs:
               "%s=%s\n" % (name, shlex.quote(str(job["env"][key]))) for name, key in (
                   ("ALLOWED_REGISTRY", "SCANNER_IMAGE_ALLOWED_REGISTRY"),
                   ("PINNED_IMAGE", "SCANNER_IMAGE_REF"),
+                  ("OIDC_IMAGE", "NGC_OIDC_IMAGE"),
                   ("DEFAULT_CHARON_PROXY", "CHARON_PROXY_SERVER"),
                   ("DEFAULT_CHARON_JOIN", "CHARON_JOIN_TOKEN"),
                   ("DEFAULT_CHARON_APP", "CHARON_APP_NAME"),
                   ("DEFAULT_CHARON_PORT", "CHARON_LOCAL_PORT"),
               )))
+          # Handed to the NGC OIDC probe so it runs the shipped login step, not a copy.
+          probe_env = "".join("%s=%s\n" % (key, job["env"][key]) for key in (
+              "SCANNER_IMAGE_REF", "NGC_OIDC_CONNECTION_ID", "NGC_OIDC_AUDIENCE", "NGC_TOKEN_EXCHANGE_URL"))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write("oidc_login=%s\n" % base64.b64encode(steps["Log in to nvcr.io with GitHub OIDC"]["run"].encode()).decode())
+              out.write("oidc_env=%s\n" % base64.b64encode(probe_env.encode()).decode())
           PY
           for f in contract.sh scan-path.sh log-sanitizer.py classify.sh report.sh enforce.sh job-env.sh; do
             test -s "$RUNNER_TEMP/$f"
@@ -614,11 +625,11 @@ jobs:
           set -euo pipefail
           # The scanner receives the job's OIDC request credentials, so callers must not be able
           # to replace the image or redirect the tunnel through their own variables.
-          if grep -nE 'vars\.(VULN_SCAN_PULSE_OSS_IMAGE|CHARON_)' .github/workflows/vuln-scan-pulse-oss.yml; then
-            echo "::error::vuln-scan-pulse-oss.yml reads the scanner image or Charon settings from caller variables"
+          if grep -nE 'vars\.(VULN_SCAN_PULSE_OSS_IMAGE|CHARON_|NGC_)' .github/workflows/vuln-scan-pulse-oss.yml; then
+            echo "::error::vuln-scan-pulse-oss.yml reads the scanner image, Charon or NGC OIDC settings from caller variables"
             exit 1
           fi
-          echo "✓ the scanner image and Charon settings are owned by the workflow"
+          echo "✓ the scanner image, Charon and NGC OIDC settings are owned by the workflow"
 
       - name: Assert the scan contract accepts and rejects the right inputs
         env:
@@ -636,7 +647,7 @@ jobs:
           # Every case starts from a valid contract and overrides exactly what it tests, so a
           # rejection can only be caused by the field under test.
           reset_case() {
-            EVENT=push; REF=refs/heads/main
+            EVENT=push; REF=refs/heads/main; RUNNER_KIND=self-hosted
             IMAGE_REF="$GOOD_IMAGE"; CLIENT_VERSION=auto
             OIDC_URL=https://oidc.example.invalid/token; OIDC_TOKEN=placeholder-not-a-real-token
             VAULT_URL=https://vault.example.invalid
@@ -651,12 +662,13 @@ jobs:
             : > "$RUNNER_TEMP/out.txt"
             : > "$RUNNER_TEMP/env.txt"
             code=0
-            GITHUB_EVENT_NAME="$EVENT" GITHUB_REF="$REF" \
+            GITHUB_EVENT_NAME="$EVENT" GITHUB_REF="$REF" RUNNER_KIND="$RUNNER_KIND" \
             GITHUB_REPOSITORY=NVIDIA/security-workflows \
             GITHUB_ENV="$RUNNER_TEMP/env.txt" GITHUB_OUTPUT="$RUNNER_TEMP/out.txt" \
             ACTIONS_ID_TOKEN_REQUEST_URL="$OIDC_URL" \
             ACTIONS_ID_TOKEN_REQUEST_TOKEN="$OIDC_TOKEN" \
             SCANNER_IMAGE_REF="$IMAGE_REF" SCANNER_IMAGE_ALLOWED_REGISTRY="$ALLOWED_REGISTRY" \
+            NGC_OIDC_IMAGE="$OIDC_IMAGE" \
             CHARON_CLIENT_VERSION="$CLIENT_VERSION" \
             CHARON_PROXY_SERVER="$CHARON_PROXY" CHARON_JOIN_TOKEN="$CHARON_JOIN" \
             CHARON_APP_NAME="$CHARON_APP" CHARON_LOCAL_PORT="$CHARON_PORT" \
@@ -768,6 +780,15 @@ jobs:
           expect_rejected "the allowed host behind another host is rejected" "pinned by sha256 digest"
           reset_case; IMAGE_REF="nvcrXio/0000000000000000/pulse/pulse-oss-cli@sha256:${DIGEST}"
           expect_rejected "a lookalike host is rejected"           "pinned by sha256 digest"
+
+          # The registry login follows the runner: Vault on self-hosted, NGC OIDC on GitHub-hosted.
+          reset_case; expect_ok "a self-hosted runner logs in through Vault" registry_auth vault
+          reset_case; RUNNER_KIND=github-hosted; IMAGE_REF="$PINNED_IMAGE"
+          expect_ok "a GitHub-hosted runner logs in through NGC OIDC" registry_auth oidc
+          reset_case; RUNNER_KIND=github-hosted; IMAGE_REF="$PINNED_IMAGE"; VAULT_URL=
+          expect_ok "a GitHub-hosted runner needs no Vault variables" registry_auth oidc
+          reset_case; RUNNER_KIND=github-hosted
+          expect_rejected "NGC OIDC pulls only the image its policy grants" "the only image NGC OIDC grants"
 
           reset_case; CLIENT_VERSION=latest
           expect_rejected "a non-semver tunnel client version is rejected" "bare semantic version"
@@ -1512,6 +1533,61 @@ jobs:
       scan_path: .pulse-oss-selftest
       build: true  # Maven resolves its dependency graph only through a build
       upload_report: true
+
+  # NGC OIDC on both runner kinds: the shipped login step, then a read of the pinned manifest.
+  # No Vault step and no 13 GB pull.
+  vuln-scan-ngc-oidc-probe:
+    name: Vulnerability scan — NGC OIDC pull (${{ matrix.runner }})
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' }}
+    needs: vuln-scan-contract
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, linux-amd64-cpu4]
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Log in with the shipped NGC OIDC step
+        env:
+          LOGIN: ${{ needs.vuln-scan-contract.outputs.oidc_login }}
+          LOGIN_ENV: ${{ needs.vuln-scan-contract.outputs.oidc_env }}
+        run: |
+          set -euo pipefail
+          install -d -m 700 "$RUNNER_TEMP/docker"
+          printf 'DOCKER_CONFIG=%s\n' "$RUNNER_TEMP/docker" >> "$GITHUB_ENV"
+          printf '%s' "$LOGIN_ENV" | base64 -d > "$RUNNER_TEMP/oidc.env"
+          cat "$RUNNER_TEMP/oidc.env" >> "$GITHUB_ENV"
+          printf '%s' "$LOGIN" | base64 -d > "$RUNNER_TEMP/oidc-login.sh"
+          set -a
+          # shellcheck disable=SC1091
+          . "$RUNNER_TEMP/oidc.env"
+          set +a
+          DOCKER_CONFIG="$RUNNER_TEMP/docker" bash -e "$RUNNER_TEMP/oidc-login.sh"
+
+      - name: Read the pinned scanner manifest
+        run: |
+          set -euo pipefail
+          docker manifest inspect "$SCANNER_IMAGE_REF" > /dev/null
+          echo "✓ ${SCANNER_IMAGE_REF%@*} manifest read with the NGC OIDC credential"
+
+      - name: Log out of nvcr.io
+        if: always()
+        run: docker logout nvcr.io >/dev/null 2>&1 || true
+
+  # GitHub-hosted: the full scan, pulling the scanner through NGC OIDC with no Vault call.
+  vuln-scan-pulse-oss-github-hosted:
+    name: Vulnerability scan (Pulse OSS) — GitHub-hosted, NGC OIDC
+    if: ${{ vars.ENABLE_PULSE_INTEGRATION == 'true' }}
+    permissions:
+      contents: read
+      id-token: write
+    uses: ./.github/workflows/vuln-scan-pulse-oss.yml
+    with:
+      runs-on: ubuntu-latest
+      scan_mode: rapid
+      failure_policy: report-only
 
   vuln-scan-assert-outcomes:
     name: Vulnerability scan — assert both outcomes

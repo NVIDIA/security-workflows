@@ -5,9 +5,9 @@
 #
 # Runs the Pulse open source CLI from nvcr.io, reaching nSpect and the
 # vulnerability backend through the Charon application tunnel on loopback. GitHub OIDC is the
-# scan identity; Vault separately supplies the registry credential for image pulling.
-#
-# The calling repository must have an nv-gha-runners grant and must see the Vault variables
+# scan identity. The registry credential for the image pull depends on the runner: on self-hosted
+# (nv-gha-runners) it comes from Vault, so the caller must see the Vault variables; on GitHub-hosted
+# runners it is an NGC credential exchanged for the job's GitHub OIDC token, with no Vault call.
 
 name: Vulnerability Scan (Pulse OSS)
 
@@ -15,7 +15,9 @@ on:
   workflow_call:
     inputs:
       runs-on:
-        description: Runner label to run on (an nv-gha-runners label).
+        description: >-
+          Runner label to run on. An nv-gha-runners label pulls the scanner with a Vault credential;
+          a GitHub-hosted label pulls it with an NGC credential from GitHub OIDC.
         type: string
         required: false
         default: linux-amd64-cpu4
@@ -142,7 +144,7 @@ on:
 
 permissions:
   contents: read
-  id-token: write  # minted twice over: Vault for the registry, Charon for the scan
+  id-token: write  # minted twice over: Vault or NGC for the registry, Charon for the scan
 
 jobs:
   pulse-oss:
@@ -168,6 +170,10 @@ jobs:
       # callers cannot substitute it.
       SCANNER_IMAGE_REF: nvcr.io/0898940053369630/pulse/pulse-oss-cli@sha256:a965d92fa8462ade2117ba1019b1a192f764d919c338a2d6b2d6b1d9a5352823  # 0.5.3-charon.13
       SCANNER_IMAGE_ALLOWED_REGISTRY: nvcr.io
+      NGC_OIDC_CONNECTION_ID: 0898940053369630/fe72a145-e3b5-42cc-a2a5-18f2f64a7e81
+      NGC_OIDC_AUDIENCE: sts.api.nvidia.com
+      NGC_TOKEN_EXCHANGE_URL: https://sts.api.nvidia.com/oauth/token
+      NGC_OIDC_IMAGE: nvcr.io/0898940053369630/pulse/pulse-oss-cli
       CHARON_PROXY_SERVER: ext-nv-prd-apps.teleport.sh:443
       CHARON_JOIN_TOKEN: charon-gha-runners
       CHARON_APP_NAME: charon
@@ -194,8 +200,12 @@ jobs:
           NVCR_VAULT_JWT_PATH: ${{ vars.NVCR_VAULT_JWT_PATH }}
           NVCR_VAULT_NAMESPACE: ${{ vars.NVCR_VAULT_NAMESPACE }}
           NVCR_VAULT_SECRET_PATH: ${{ vars.NVCR_VAULT_SECRET_PATH }}
+          RUNNER_KIND: ${{ runner.environment }}
         run: |
           set -euo pipefail
+
+          # Vault refuses GitHub-hosted runners, so they pull through the NGC token exchange instead.
+          if [[ "${RUNNER_KIND:-}" == github-hosted ]]; then registry_auth=oidc; else registry_auth=vault; fi
 
           # Fork-authored code must not reach a job holding OIDC on an untrusted event.
           # Consumers trigger this on push, including the copy-pr-bot mirrored
@@ -209,14 +219,16 @@ jobs:
 
           # Name the missing variable rather than letting the Vault action fail on
           # "Input required and not supplied: url". vars resolves against the caller.
-          missing=()
-          for name in NV_VAULT_URL NVCR_VAULT_ROLE NVCR_VAULT_JWT_PATH \
-            NVCR_VAULT_NAMESPACE NVCR_VAULT_SECRET_PATH; do
-            [[ -n "${!name:-}" ]] || missing+=("$name")
-          done
-          if (( ${#missing[@]} > 0 )); then
-            echo "::error::Missing Actions variable(s): ${missing[*]}. They must be visible to the calling repository — ask the GitHub-First platform team to provision them for this organization."
-            exit 1
+          if [[ "$registry_auth" == vault ]]; then
+            missing=()
+            for name in NV_VAULT_URL NVCR_VAULT_ROLE NVCR_VAULT_JWT_PATH \
+              NVCR_VAULT_NAMESPACE NVCR_VAULT_SECRET_PATH; do
+              [[ -n "${!name:-}" ]] || missing+=("$name")
+            done
+            if (( ${#missing[@]} > 0 )); then
+              echo "::error::Missing Actions variable(s): ${missing[*]}. They must be visible to the calling repository — ask the GitHub-First platform team to provision them for this organization."
+              exit 1
+            fi
           fi
 
           # The quotes matter: a quoted subexpression is literal, so the '.' in the host is a
@@ -224,6 +236,10 @@ jobs:
           # '@' and ':', so a tag cannot ride along with the digest.
           if [[ ! "$SCANNER_IMAGE_REF" =~ ^"$SCANNER_IMAGE_ALLOWED_REGISTRY"/[A-Za-z0-9][A-Za-z0-9._/-]*@sha256:[0-9a-f]{64}$ ]]; then
             echo "::error::The scanner image must be an ${SCANNER_IMAGE_ALLOWED_REGISTRY} reference pinned by sha256 digest."
+            exit 1
+          fi
+          if [[ "$registry_auth" == oidc && "${SCANNER_IMAGE_REF%@*}" != "$NGC_OIDC_IMAGE" ]]; then
+            echo "::error::On GitHub-hosted runners the scanner image must be ${NGC_OIDC_IMAGE}, the only image NGC OIDC grants."
             exit 1
           fi
           # The value reaches teleport-actions/setup, which builds a download URL from it.
@@ -460,6 +476,7 @@ jobs:
           printf 'DOCKER_CONFIG=%s\n' "$docker_config" >> "$GITHUB_ENV"
 
           {
+            printf 'registry_auth=%s\n' "$registry_auth"
             printf 'resolved_mode=%s\n' "$resolved_mode"
             printf 'project_name=%s\n' "${GITHUB_REPOSITORY#*/}"
             printf 'project_version=%s\n' "$INPUT_REGISTERED_BRANCH"
@@ -644,6 +661,7 @@ jobs:
           PY
 
       - name: Import nvcr.io credentials from Vault
+        if: steps.contract.outputs.registry_auth == 'vault'
         uses: hashicorp/vault-action@4c06c5ccf5c0761b6029f56cfb1dcf5565918a3b  # v3.4.0
         with:
           url: ${{ vars.NV_VAULT_URL }}
@@ -657,12 +675,76 @@ jobs:
             ${{ vars.NVCR_VAULT_SECRET_PATH }} password | NVCR_IO_PASSWORD
 
       - name: Log in to nvcr.io
+        if: steps.contract.outputs.registry_auth == 'vault'
         uses: docker/login-action@af1e73f918a031802d376d3c8bbc3fe56130a9b0  # v4.4.0
         with:
           registry: nvcr.io
           username: ${{ env.NVCR_IO_USERNAME }}
           password: ${{ env.NVCR_IO_PASSWORD }}
           logout: false
+
+      # The NGC credential lasts 10 minutes, so it is minted immediately before the pull.
+      - name: Log in to nvcr.io with GitHub OIDC
+        if: steps.contract.outputs.registry_auth == 'oidc'
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY'
+          import base64, json, os, subprocess, urllib.error, urllib.parse, urllib.request
+
+          def fail(message):
+              raise SystemExit(f"::error::{message}")
+
+          request = urllib.request.Request(
+              os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=" + urllib.parse.quote(os.environ["NGC_OIDC_AUDIENCE"], safe=""),
+              headers={"Authorization": "bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          try:
+              with urllib.request.urlopen(request, timeout=30) as response:
+                  id_token = json.load(response)["value"]
+          except (OSError, ValueError, KeyError):
+              fail("Could not obtain a GitHub OIDC token for the NGC token exchange.")
+          print(f"::add-mask::{id_token}")
+
+          # Non-secret claims, recorded for audit and for binding the NGC trust policy.
+          payload = id_token.split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          for key in ("repository", "ref", "job_workflow_ref", "job_workflow_sha", "runner_environment"):
+              print(f"{key}: {claims.get(key)}")
+
+          exchange = urllib.request.Request(
+              os.environ["NGC_TOKEN_EXCHANGE_URL"], method="POST",
+              headers={"Content-Type": "application/x-www-form-urlencoded"},
+              data=urllib.parse.urlencode({
+                  "grant_type": "urn:ietf:params:oauth:grant-type:token-exchange",
+                  "subject_token": id_token,
+                  "subject_token_type": "urn:ietf:params:oauth:token-type:id_token",
+                  "ngc_oidc_connection_id": os.environ["NGC_OIDC_CONNECTION_ID"],
+                  "audience": "private-registry",
+              }).encode())
+          try:
+              with urllib.request.urlopen(exchange, timeout=30) as response:
+                  access_token = json.load(response).get("access_token")
+          except urllib.error.HTTPError as error:
+              try:
+                  detail = json.loads(error.read())
+              except ValueError:
+                  detail = {}
+              fail("NGC token exchange failed: HTTP %d %s %s (Nv-Request-Id: %s)" % (
+                  error.code, detail.get("error", ""), detail.get("error_description", ""),
+                  error.headers.get("Nv-Request-Id", "none")))
+          except (OSError, ValueError) as error:
+              fail(f"NGC token exchange did not complete: {getattr(error, 'reason', error)}")
+          if not access_token:
+              fail("NGC token exchange returned no access_token.")
+          print(f"::add-mask::{access_token}")
+
+          login = subprocess.run(
+              ["docker", "login", "nvcr.io", "--username", "$oauthtoken", "--password-stdin"],
+              input=access_token.encode(), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+          if login.returncode:
+              fail("docker login to nvcr.io with the NGC credential failed: "
+                   + login.stderr.decode(errors="replace").strip()[:300])
+          print("Logged in to nvcr.io with an NGC credential from GitHub OIDC.")
+          PY
 
       - name: Pull Pulse OSS scanner image
         id: image

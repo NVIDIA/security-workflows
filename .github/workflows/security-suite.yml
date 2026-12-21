@@ -34,7 +34,7 @@ on:
       enable-vuln-scan:
         description: >-
           Run the Pulse OSS vulnerability scan (vuln-scan-pulse-oss.yml). Off by default.
-          Requires self-hosted nv-gha-runners. Set nspect-id to record findings against an
+          Runs on nv-gha-runners (Vault) or GitHub-hosted runners (NGC OIDC); see vuln-runs-on. Set nspect-id to record findings against an
           nSpect registration; without it the scan runs unregistered and rapid-only.
         type: boolean
         required: false
@@ -97,7 +97,9 @@ on:
         required: false
         default: ''
       vuln-runs-on:
-        description: Runner label for the Pulse OSS vulnerability scan (an nv-gha-runners label).
+        description: >-
+          Runner label for the Pulse OSS vulnerability scan. An nv-gha-runners label pulls the scanner
+          through Vault; a GitHub-hosted label pulls it through NGC OIDC.
         type: string
         required: false
         default: linux-amd64-cpu4
