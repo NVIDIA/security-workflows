@@ -366,6 +366,48 @@ jobs:
           fi
           echo "✓ $ref"
 
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: '3.x'
+
+      # The live lanes run on nv-gha-runners and cover only the passing side; the refusals are asserted here so the run stays green.
+      - name: Assert the runner check comes first and fails closed
+        run: |
+          set -euo pipefail
+          pip install --quiet pyyaml
+          python - <<'PY'
+          import os, pathlib, yaml
+          steps = yaml.safe_load(pathlib.Path(".github/workflows/secret-scan-pulse.yml").read_text())["jobs"]["pulse-secret"]["steps"]
+          check = steps[0]
+          assert check.get("id") == "require-self-hosted", "the runner check must be the job's first step, got %r" % check.get("name")
+          # Split so Actions does not evaluate the expression inside this script.
+          assert check["env"]["RUNNER_KIND"] == "$" "{{ runner.environment }}", "the runner check must read runner.environment"
+          enforce = next(s for s in steps if s.get("name") == "Enforce scan result")
+          assert "steps.require-self-hosted.outcome == 'success'" in enforce["if"], "Enforce scan result must not run after a refused runner"
+          pathlib.Path(os.environ["RUNNER_TEMP"], "require-self-hosted.sh").write_text(check["run"])
+          PY
+
+          check="$RUNNER_TEMP/require-self-hosted.sh"
+          failures=0
+          for kind in github-hosted "" Self-Hosted self-hosted-x; do
+            code=0
+            RUNNER_KIND="$kind" bash "$check" > "$RUNNER_TEMP/log.txt" 2>&1 || code=$?
+            if [ "$code" -eq 0 ] || ! grep -q '::error::' "$RUNNER_TEMP/log.txt"; then
+              echo "::error::runner environment '${kind}' was not refused with an ::error:: message (exit ${code})"
+              failures=$((failures+1))
+            else
+              echo "✓ refused '${kind}'"
+            fi
+          done
+          if ! RUNNER_KIND=self-hosted bash "$check" > "$RUNNER_TEMP/log.txt" 2>&1; then
+            echo "::error::a self-hosted runner was refused"
+            cat "$RUNNER_TEMP/log.txt"
+            failures=$((failures+1))
+          else
+            echo "✓ accepted 'self-hosted'"
+          fi
+          [ "$failures" -eq 0 ]
+
   # ============================================================================
   # Security suite — self test the fan-out and the enable-* gating.
   # It runs only when the Pulse integration environment is available.
