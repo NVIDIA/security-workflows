@@ -18,6 +18,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Changed
 
+- Secret scan — **fails closed on any runner that is not self-hosted.** The Pulse Secret Scanner runs only on NVIDIA self-hosted runners. The job's first step now fails on any other runner, before any Vault request or image pull, and names the fix. Callers on `nv-gha-runners` see no change; on GitHub-hosted runners the scan already failed at the Vault login and now fails at the first step. CI checks, on `ubuntu-latest`, that the check refuses that runner, that the scanner image cannot be pulled anonymously, and that Vault refuses the scan's login. The workflow and READMEs no longer describe the scanner as TruffleHog Enterprise.
 - Malware scan — the scanner is pinned to `pulse-malware-scanner-cli` `2.1.0` (was `2.0.1`), Pulse's current release and the first with OCI artifact scanning, so all four malware scans run the same image. Its source-code scan is unchanged from `2.0.1` apart from a patch update of Pulse's client library.
 
 ### Known limitations
